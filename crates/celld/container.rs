@@ -1,3 +1,4 @@
+// Modified by ryuzcorp (ryuzcorp/celld): exec() waits for start(); exec pty/resize; fence node-netns exception; process-granularity exec kill; kill conformance tests; exec reads survive their subscribing event; worker container endpoints for the tenant egress policy.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! Containers attached to Durable Objects: the engine side of
@@ -823,6 +824,59 @@ impl ContainerEngine {
     /// The cell's handle, if the cell started on this node.
     pub fn cell(&self, scope: &str) -> Option<Arc<CellContainer>> {
         self.cells.lock().unwrap().get(scope).cloned()
+    }
+
+    /// Whether the node published `(ip, port)` to Workers as a container
+    /// endpoint: a bridge address on Linux (every port reaches the same
+    /// container), or exactly `127.0.0.1` plus a mapped host port where
+    /// ports are published. Only running containers count, so a stale
+    /// address stops matching when its container stops. The tenant
+    /// egress policy exempts these endpoints, because the `getTcpPort()`
+    /// path dials them by design.
+    pub fn is_worker_container_endpoint(&self, ip: std::net::IpAddr, port: u16) -> bool {
+        use std::net::IpAddr;
+        for cell in self.cells.lock().unwrap().values() {
+            let state = cell.state.lock().unwrap();
+            if !state.running {
+                continue;
+            }
+            match &state.address {
+                Address::Ip(addr) => {
+                    if addr.parse::<IpAddr>().is_ok_and(|known| known == ip) {
+                        return true;
+                    }
+                }
+                Address::Published(ports) => {
+                    if ip == IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+                        && ports.values().any(|mapped| *mapped == port)
+                    {
+                        return true;
+                    }
+                }
+                Address::None => {}
+            }
+        }
+        false
+    }
+
+    /// Whether `ip` is one of this node's container bridge addresses,
+    /// without regard to port. Only the Linux form qualifies: a bridge
+    /// IP names its container on every port, while a published loopback
+    /// port cannot be verified without the port.
+    pub fn is_worker_container_ip(&self, ip: std::net::IpAddr) -> bool {
+        use std::net::IpAddr;
+        for cell in self.cells.lock().unwrap().values() {
+            let state = cell.state.lock().unwrap();
+            if !state.running {
+                continue;
+            }
+            if let Address::Ip(addr) = &state.address {
+                if addr.parse::<IpAddr>().is_ok_and(|known| known == ip) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// The memory the node's running containers reserve, summed over their
