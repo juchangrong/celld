@@ -1,0 +1,160 @@
+name: d0 release
+
+# Builds the celld binary d0 runs and drafts a GitHub release for it.
+#
+# Push the release commit to the `d0-candidate` branch. The workflow reads
+# the release label from `D0_RELEASE` (for example `0.6.3-d0.1`), checks it
+# against the crate version, runs the test suite, builds the Linux
+# binaries, attests their provenance, and creates a DRAFT release tagged
+# `v<label>` on that commit. Publishing the draft is a manual step; d0's
+# build.sh then downloads `celld-x86_64-unknown-linux-gnu.gz` from it and
+# pins its sha256.
+on:
+  push:
+    branches:
+      - d0-candidate
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: d0-release-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_VERSION: 1.98.1
+
+jobs:
+  label:
+    name: Read the release label
+    runs-on: ubuntu-22.04
+    outputs:
+      label: ${{ steps.label.outputs.label }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: label
+        run: |
+          set -euo pipefail
+          label=$(tr -d '[:space:]' < D0_RELEASE)
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/celld/Cargo.toml | head -1)
+          case "$label" in
+            "$version"-d0.[0-9]*) ;;
+            *) echo "D0_RELEASE '$label' must be '$version-d0.<n>'" >&2; exit 1 ;;
+          esac
+          echo "label=$label" >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Test
+    needs: label
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - name: cargo test
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          cargo test --workspace --locked
+
+  build:
+    name: Build celld ${{ matrix.target }}
+    needs: label
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          cargo build --release --locked
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/celld/Cargo.toml | head -1)
+          target/release/celld --version | grep -F "$version"
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          # -n omits name and timestamp so the envelope is reproducible
+          # whenever the binary is.
+          gzip -9 -n -c target/release/celld > "out/celld-${{ matrix.target }}.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: celld-${{ matrix.target }}
+          path: out/celld-${{ matrix.target }}.gz
+          if-no-files-found: error
+
+  draft-release:
+    name: Attest and draft the release
+    needs: [label, test, build]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      # LICENSE and NOTICE travel with the binaries, as Apache-2.0 requires.
+      - name: Check assets and write checksums
+        run: |
+          set -euo pipefail
+          cp LICENSE NOTICE assets/
+          cd assets
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            test -f "celld-$target.gz"
+          done
+          sha256sum celld-*.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: Attest build provenance
+        if: github.event.repository.visibility == 'public'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: assets/*.gz
+      - name: Create or refresh the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LABEL: ${{ needs.label.outputs.label }}
+        run: |
+          set -euo pipefail
+          tag="v$LABEL"
+          existing=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || echo absent)
+          if [ "$existing" = "false" ]; then
+            echo "release $tag is already published; bump D0_RELEASE" >&2
+            exit 1
+          fi
+          if [ "$existing" = "true" ]; then
+            gh release delete "$tag" --yes
+          fi
+          {
+            echo "celld for d0: upstream denoland/celld (main of this fork) plus the patches below."
+            echo
+            # main mirrors upstream, so main..HEAD is exactly the fork's patches.
+            git log --reverse --format='- %s (%h)' "origin/main..$GITHUB_SHA"
+            echo
+            echo '```'
+            cat assets/SHA256SUMS
+            echo '```'
+          } > /tmp/notes.md
+          gh release create "$tag" \
+            --draft \
+            --target "$GITHUB_SHA" \
+            --title "$tag" \
+            --notes-file /tmp/notes.md \
+            assets/*
