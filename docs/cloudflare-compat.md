@@ -68,6 +68,9 @@ An unsupported feature that does not cause an error is a defect.
   response.
 - celld writes the canonical reason phrase for a status code, not the
   response's `statusText`.
+- An inbound `request.signal` aborts when the client disconnects, also while a
+  streamed response body is still being sent. A body that is a proxied
+  `fetch()` response cancels its source instead of aborting the signal.
 - A remote Durable Object call cannot retry after request-body transmission
   starts because celld keeps no replay copy.
 - A remote Durable Object call waits for a rejected owner generation to change

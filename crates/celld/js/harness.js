@@ -1,4 +1,4 @@
-// Modified by ryuzcorp (ryuzcorp/celld): ctx.container.images; clone() of streaming and disturbed bodies; __celld$do on the service-binding RPC path; container exec pty/resize; cross-isolate RPC stubs and streams; container exec AbortSignal; test-only fake kill completion; exec reads survive their subscribing event; context end aborts finished uploads; tenant egress policy; node:zlib callback and stream forms, crc32; Node.js Timeout objects from the global timers.
+// Modified by ryuzcorp (ryuzcorp/celld): ctx.container.images; clone() of streaming and disturbed bodies; __celld$do on the service-binding RPC path; container exec pty/resize; cross-isolate RPC stubs and streams; container exec AbortSignal; test-only fake kill completion; exec reads survive their subscribing event; context end aborts finished uploads; tenant egress policy; node:zlib callback and stream forms, crc32; request.signal follows a streamed response; Node.js Timeout objects from the global timers.
 // The DO object model and the Cloudflare-compatible runtime surface, run
 // once per isolate by `js.rs::install_harness` after the Web-API prelude.
 // Lived as a 4,000-line raw string inside js.rs until 2026-07-29; it is a
@@ -2970,9 +2970,25 @@ const __abortIncomingRequest = __celld.__abortIncomingRequest = (requestId) => {
 __celld.__registerIncomingRequest = (requestId, request) => {
   __incomingRequestSignals.set(String(requestId), request.signal);
 };
-__celld.__finishIncomingRequest = (requestId) => {
-  __incomingRequestSignals.delete(String(requestId));
+// A streamed answer keeps the exchange open: the client cancelling the body
+// aborts the request's signal. A body that is a host stream (a proxied
+// fetch) is left on its native path; cancelling it reaches its source.
+const __linkIncomingSignal = (signal, response) => {
+  if (!signal || signal.aborted || !(response instanceof Response) ||
+      response._bodyBytes !== null || response.body === null ||
+      typeof response.body.__celldStreamId === "number") return;
+  __attachResponseRequestCancellation(response, {
+    signal,
+    abort: (reason) => __abortSignal(signal, reason),
+  }, false);
 };
+__celld.__finishIncomingRequest = (requestId, response) => {
+  const signal = __incomingRequestSignals.get(String(requestId));
+  __incomingRequestSignals.delete(String(requestId));
+  if (response !== undefined) __linkIncomingSignal(signal, response);
+};
+__celld.__linkIncomingRequest = (request, response) =>
+  __linkIncomingSignal(request?.signal, response);
 __celld.__retireInputGateContext = (context) => {
   for (const [scope, block] of __cellBlocks) {
     const retired = [...block.events].filter(([, record]) =>

@@ -220,6 +220,15 @@ export default {
       return Response.json({ ok: failures.length === 0, failures });
     }
     if (pathname === "/check/sse-events") return Response.json({ events });
+    // Answered at once with a body that never ends: the client leaving
+    // mid-stream must abort request.signal.
+    if (pathname === "/signal/stream") {
+      request.signal.addEventListener("abort", () =>
+        events.push("signal aborted: " + request.signal.reason?.message));
+      const { readable, writable } = new TransformStream();
+      writable.getWriter().write(new TextEncoder().encode("open\n"));
+      return new Response(readable);
+    }
     return new Response("not found", { status: 404 });
   },
 };

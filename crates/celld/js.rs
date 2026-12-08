@@ -1,4 +1,4 @@
-// Modified by ryuzcorp (ryuzcorp/celld): node:crypto scrypt; container exec resize op; cross-isolate RPC stubs and streams; test-only fake exec ops; fake kill completion op; exec reads survive their subscribing event; per-node Workers Cache API ops; tenant egress policy.
+// Modified by ryuzcorp (ryuzcorp/celld): node:crypto scrypt; container exec resize op; cross-isolate RPC stubs and streams; test-only fake exec ops; fake kill completion op; exec reads survive their subscribing event; per-node Workers Cache API ops; tenant egress policy; request.signal follows a streamed response.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 // The raw V8 adapter and its child modules remain outside the Actor execution
@@ -5701,7 +5701,7 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool) {
     }
     // Finishing is the shell's to undo only where the shell registered.
     if let Some(id) = entry.active_request_id {
-        finish_incoming_request(tc, id);
+        finish_incoming_request(tc, id, None);
     }
     let background = end_event_context(tc).ok().flatten();
     entry.background = background.map(|promise| v8::Global::new(tc, promise));
@@ -5739,10 +5739,12 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
             v8::PromiseState::Fulfilled => {
                 let guard = CurrentGuard::enter(entry.context.clone());
                 let value = promise.result(tc);
-                entry.answer_settled(tc, value);
+                // Finished before answering, so the signal is tied to the
+                // response's body before the host starts reading it.
                 if let Some(request_id) = entry.active_request_id {
-                    finish_incoming_request(tc, request_id);
+                    finish_incoming_request(tc, request_id, Some(value));
                 }
+                entry.answer_settled(tc, value);
                 drop(guard);
             }
             v8::PromiseState::Rejected => {
@@ -5755,7 +5757,7 @@ fn settle(tc: &mut v8::PinScope, entry: &mut InFlight) {
                 let _ = end_event_context(tc);
                 entry.context.seal_wait_until();
                 if let Some(request_id) = entry.active_request_id {
-                    finish_incoming_request(tc, request_id);
+                    finish_incoming_request(tc, request_id, None);
                 }
                 drop(guard);
                 entry.fail_in_turn(anyhow!("rejected: {reason}"));
@@ -5865,6 +5867,18 @@ fn start_fetch<'s>(
         }
         Some(request_id) => {
             clear_request_cancellation(request_id);
+            // Already answered: its streamed body is still running, and a
+            // client that leaves mid-stream must still abort the signal.
+            let response = match ret.try_cast::<v8::Promise>() {
+                Ok(promise) if promise.state() == v8::PromiseState::Fulfilled => {
+                    Some(promise.result(tc))
+                }
+                Ok(_) => None,
+                Err(_) => Some(ret),
+            };
+            if let Some(response) = response {
+                link_incoming_request(tc, req, response);
+            }
             None
         }
         None => None,
@@ -12711,13 +12725,35 @@ fn register_incoming_request(
     Ok(())
 }
 
-fn finish_incoming_request(tc: &mut v8::PinScope, request_id: RequestId) {
+/// Retire an incoming request's abort registration. With the handler's
+/// answer, a streamed body's cancellation by the client then aborts the
+/// request's signal, as workerd's `enable_request_signal` does.
+fn finish_incoming_request(
+    tc: &mut v8::PinScope,
+    request_id: RequestId,
+    response: Option<v8::Local<v8::Value>>,
+) {
     let Ok(function) = internal_function(tc, "__finishIncomingRequest") else {
         return;
     };
     let id = v8::String::new(tc, &request_id_string(request_id)).unwrap();
     let recv = v8::undefined(tc).into();
-    let _ = function.call(tc, recv, &[id.into()]);
+    let response = response.unwrap_or_else(|| v8::undefined(tc).into());
+    let _ = function.call(tc, recv, &[id.into(), response]);
+}
+
+/// The same tie for a handler that answered before it could suspend, so it
+/// was never registered by id.
+fn link_incoming_request(
+    tc: &mut v8::PinScope,
+    request: v8::Local<v8::Value>,
+    response: v8::Local<v8::Value>,
+) {
+    let Ok(function) = internal_function(tc, "__linkIncomingRequest") else {
+        return;
+    };
+    let recv = v8::undefined(tc).into();
+    let _ = function.call(tc, recv, &[request, response]);
 }
 
 fn make_request<'s>(

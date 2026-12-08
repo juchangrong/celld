@@ -12,7 +12,8 @@
 //! cloudflare:node's `httpServerHandler`, the way workerd serves one. The
 //! node:http exchanges are read off the wire, so status, headers and
 //! streamed bodies are what a client sees. Disconnects are a client that
-//! drops its socket mid-stream; the fixture records what the server saw.
+//! drops its socket mid-stream; the fixture records what the server saw,
+//! including `request.signal` aborting under a streamed response.
 //!
 //! One `celld dev` serves the fixture. There are no fixed sleeps: every
 //! wait polls an observable condition with a deadline, and the server guard
@@ -348,6 +349,9 @@ fn node_compat_conformance() {
     // A client that leaves an event stream: the server sees `aborted` and
     // `close` on the request and `close` on the response.
     open_and_leave(&node, "/node/sse", "data: hello");
+    // A handler that answered at once with an endless body: the client
+    // leaving mid-stream aborts request.signal.
+    open_and_leave(&node, "/signal/stream", "open");
     let events = poll_until("disconnect events", Duration::from_secs(30), || {
         let events = get_json(&node, "/check/sse-events")["events"].clone();
         let list: Vec<String> = events
@@ -355,7 +359,12 @@ fn node_compat_conformance() {
             .iter()
             .filter_map(|event| event.as_str().map(str::to_string))
             .collect();
-        let want = ["req aborted", "res close", "req close"];
+        let want = [
+            "req aborted",
+            "res close",
+            "req close",
+            "signal aborted: The client has disconnected",
+        ];
         want.iter()
             .all(|event| list.iter().any(|seen| seen == event))
             .then_some(list)
