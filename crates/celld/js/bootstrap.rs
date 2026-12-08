@@ -1,3 +1,4 @@
+// Modified by ryuzcorp (ryuzcorp/celld): enable_nodejs_global_timers.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! Isolate bootstrap: what a fresh context needs before user code runs.
@@ -584,6 +585,11 @@ pub(super) fn inject_compatibility_flags(scope: &mut v8::PinScope, compat: Compa
     set_flag(scope, "sqlite_vec", compat.sqlite_vec);
     set_flag(
         scope,
+        "enable_nodejs_global_timers",
+        compat.nodejs_global_timers,
+    );
+    set_flag(
+        scope,
         "fetcher_no_get_put_delete",
         !compat.fetcher_get_put_delete,
     );
@@ -1032,12 +1038,14 @@ pub(super) fn inject_storage_compatibility(scope: &mut v8::PinScope, compat: Com
          c.compat.jsRpc = {};\n\
          c.compat.fetcherGetPutDelete = {};\n\
          c.compat.websocketStandardBinaryType = {};\n\
-         c.compat.queueJsonMessages = {};",
+         c.compat.queueJsonMessages = {};\n\
+         c.compat.nodejsGlobalTimers = {};",
         compat.delete_all_deletes_alarm,
         compat.js_rpc,
         compat.fetcher_get_put_delete,
         compat.websocket_standard_binary_type,
         compat.queue_json_messages,
+        compat.nodejs_global_timers,
     );
     run_internal_snippet(scope, &source).ok_or_else(|| anyhow!("compatibility install failed"))?;
     Ok(())

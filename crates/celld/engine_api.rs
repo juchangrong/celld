@@ -1,4 +1,4 @@
-// Modified by ryuzcorp (ryuzcorp/celld): D1 export operator-ingress marker; ported from meln1k/celld: report wake coverage after maintenance (e6cb9a3); shared-cell compat union.
+// Modified by ryuzcorp (ryuzcorp/celld): D1 export operator-ingress marker; ported from meln1k/celld: report wake coverage after maintenance (e6cb9a3); shared-cell compat union; enable_nodejs_global_timers.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! Engine-neutral types and helpers that the cell runtimes and the host
@@ -264,6 +264,10 @@ pub struct Compat {
     /// Queue bodies default to JSON on compatibility dates after 2024-03-18;
     /// older deployments retain the V8 structured-clone default.
     pub queue_json_messages: bool,
+    /// `enable_nodejs_global_timers` (off = `no_nodejs_global_timers`,
+    /// implied by `nodejs_compat` on and after 2026-02-10): the global
+    /// `setTimeout`/`setInterval` return Node.js `Timeout` objects.
+    pub nodejs_global_timers: bool,
 }
 
 impl Compat {
@@ -298,6 +302,8 @@ impl Compat {
     ///   and its internal queue stubs call fetch/RPC, never the helpers.
     /// - `websocket_standard_binary_type` is read only when constructing
     ///   a `WebSocket`; the shared cells construct none.
+    /// - `nodejs_global_timers` only changes what the global timer
+    ///   functions return; the shared cells keep no timer handle.
     ///
     /// No tenant code runs in the runtime isolate, so the reflected
     /// `Cloudflare.compatibilityFlags` there is unread too. A future
@@ -314,6 +320,7 @@ impl Compat {
             websocket_standard_binary_type: self.websocket_standard_binary_type
                 || other.websocket_standard_binary_type,
             queue_json_messages: self.queue_json_messages || other.queue_json_messages,
+            nodejs_global_timers: self.nodejs_global_timers || other.nodejs_global_timers,
         }
     }
 }

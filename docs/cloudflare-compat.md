@@ -66,6 +66,8 @@ An unsupported feature that does not cause an error is a defect.
   cannot prove the geolocation, colo, or TLS metadata.
 - celld removes `Content-Length` from a Worker response, except for a `HEAD`
   response.
+- celld writes the canonical reason phrase for a status code, not the
+  response's `statusText`.
 - A remote Durable Object call cannot retry after request-body transmission
   starts because celld keeps no replay copy.
 - A remote Durable Object call waits for a rejected owner generation to change
@@ -151,7 +153,24 @@ execution.
   ciphers, RSA-PSS, or DSA signatures and key generation.
 - `KeyObject.toCryptoKey()` applies the requested algorithm, extractability,
   and usages to an asymmetric key.
-- `node:zlib` implements only the synchronous gzip and deflate functions.
+- `node:zlib` implements gzip, deflate, and raw deflate as synchronous,
+  callback, and stream (`createGzip()` and others) functions, `unzip()` and
+  `unzipSync()`, and `crc32()`. Brotli, zstd, `createUnzip()`, and every
+  option other than the format are unavailable.
+- `node:url` implements `fileURLToPath()`, `pathToFileURL()`, `format()`,
+  `urlToHttpOptions()`, `domainToASCII()`, and `domainToUnicode()` for POSIX
+  paths, and exports the global `URL` and `URLSearchParams`. The legacy
+  `parse()`, `resolve()`, and `resolveObject()` throw an error.
+- `node:http` implements the server side as workerd does: `Server.listen()`
+  binds a port in the isolate's port table, not a socket, and
+  `httpServerHandler()` or `handleAsNodeRequest()` from `cloudflare:node`
+  hands a `Request` to the server on that port. A server that never listens
+  loads and does nothing. The client (`request()`, `get()`) throws an error,
+  and the server emits no `upgrade` event.
+- With `nodejs_compat` on or after 2026-02-10, or with
+  `enable_nodejs_global_timers`, the global `setTimeout()` and `setInterval()`
+  return Node.js `Timeout` objects. `ref()` and `unref()` change only
+  `hasRef()`.
 - `node:fs` provides `access`, `mkdir`, `realpath`, `stat`, `lstat`, and
   `readFile`. It exposes an empty, request-local `/tmp` and a read-only
   `/bundle` that contains the Worker modules.
@@ -192,6 +211,8 @@ celld honors these compatibility flags:
 - `fetcher_no_get_put_delete`
 - `sqlite_vec`
 - `websocket_standard_binary_type`
+- `enable_nodejs_global_timers`, also implied by `nodejs_compat` on or after
+  2026-02-10
 - The static-assets navigation flags
 
 celld accepts every other flag without effect.

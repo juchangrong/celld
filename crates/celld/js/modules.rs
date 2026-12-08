@@ -1,3 +1,4 @@
+// Modified by ryuzcorp (ryuzcorp/celld): node:url, node:http server and cloudflare:node modules.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 //! ES module resolution and compilation.
@@ -38,6 +39,8 @@ static_source!(COMPRESSION_STREAMS_SOURCE, "compression_streams.js");
 static_source!(BYTE_STREAMS_SOURCE, "byte_streams.js");
 static_source!(SET_IMMEDIATE_SOURCE, "set_immediate.js");
 static_source!(URL_PATTERN_SOURCE, "url_pattern.js");
+static_source!(NODE_URL_SOURCE, "node_url.js");
+static_source!(NODE_HTTP_SOURCE, "node_http.js");
 
 #[cfg(all(test, celld_internal_tests))]
 static INTERNAL_MODULE_SOURCES: &[(&str, &v8::OneByteConst)] = &[
@@ -64,6 +67,8 @@ static INTERNAL_MODULE_SOURCES: &[(&str, &v8::OneByteConst)] = &[
     ("byte_streams.js", &BYTE_STREAMS_SOURCE),
     ("set_immediate.js", &SET_IMMEDIATE_SOURCE),
     ("url_pattern.js", &URL_PATTERN_SOURCE),
+    ("node_url.js", &NODE_URL_SOURCE),
+    ("node_http.js", &NODE_HTTP_SOURCE),
 ];
 
 #[cfg(all(test, celld_internal_tests))]
@@ -442,6 +447,23 @@ const LAZY_MODULES: &[LazyModule] = &[
         specs: &["stream/consumers", "node:stream/consumers"],
         global: "__streamConsumers",
         source: &NODE_STREAM_SOURCE,
+    },
+    LazyModule {
+        specs: &["url", "node:url"],
+        global: "__urlModule",
+        source: &NODE_URL_SOURCE,
+    },
+    // One source defines node:http and cloudflare:node, which routes a
+    // Fetch request to a node:http server; either guard covers the other.
+    LazyModule {
+        specs: &["http", "node:http"],
+        global: "__httpModule",
+        source: &NODE_HTTP_SOURCE,
+    },
+    LazyModule {
+        specs: &["cloudflare:node"],
+        global: "__cfNodeModule",
+        source: &NODE_HTTP_SOURCE,
     },
 ];
 

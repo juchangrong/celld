@@ -1,4 +1,4 @@
-// Modified by ryuzcorp (ryuzcorp/celld): ctx.container.images; clone() of streaming and disturbed bodies; __celld$do on the service-binding RPC path; container exec pty/resize; cross-isolate RPC stubs and streams; container exec AbortSignal; test-only fake kill completion; exec reads survive their subscribing event; context end aborts finished uploads; tenant egress policy.
+// Modified by ryuzcorp (ryuzcorp/celld): ctx.container.images; clone() of streaming and disturbed bodies; __celld$do on the service-binding RPC path; container exec pty/resize; cross-isolate RPC stubs and streams; container exec AbortSignal; test-only fake kill completion; exec reads survive their subscribing event; context end aborts finished uploads; tenant egress policy; node:zlib callback and stream forms, crc32; Node.js Timeout objects from the global timers.
 // The DO object model and the Cloudflare-compatible runtime surface, run
 // once per isolate by `js.rs::install_harness` after the Web-API prelude.
 // Lived as a 4,000-line raw string inside js.rs until 2026-07-29; it is a
@@ -1249,22 +1249,21 @@ __celld.__makeR2Bucket = (binding, bucketName) => ({
 // right now: for a timeout that is the same id, and for an interval it is a
 // fresh id each round. Clearing therefore cancels the armed op, not the id.
 const __timers = new Map();
-const __clearTimer = (id) => {
+// A Node.js `Timeout` (workerd's `enable_nodejs_global_timers`) stands for
+// its id: clearing takes either, and `+timeout` is the id.
+const __timerId = (id) =>
+  id !== null && typeof id === "object" && __timerHandles.has(id)
+    ? __timerHandles.get(id).id : id;
+const __timerHandles = new WeakMap();
+const __clearTimer = (handle) => {
+  const id = __timerId(handle);
   const armed = __timers.get(id);
   if (armed === undefined) return;
   __timers.delete(id);
   __timer_cancel(armed);
 };
-globalThis.setTimeout = (cb, ms, ...a) => {
-  const id = __timer_alloc();
-  __timers.set(id, id);
-  __op_timer(id, ms | 0).then(() => {
-    if (!__timers.delete(id)) return;
-    cb(...a);
-  });
-  return id;
-};
-globalThis.setInterval = (cb, ms, ...a) => {
+// `arm(id, armed)` arms one round of timer `id` on host op `armed`.
+const __startTimer = (cb, ms, args, repeat) => {
   const id = __timer_alloc();
   const delay = ms | 0;
   const arm = (armed) => {
@@ -1278,13 +1277,39 @@ globalThis.setInterval = (cb, ms, ...a) => {
       // Arm the next round before the callback runs. A `clearInterval`
       // inside the callback must end the interval, and arming after the
       // callback would undo it.
-      arm(__timer_alloc());
-      cb(...a);
+      if (repeat) arm(__timer_alloc());
+      else __timers.delete(id);
+      cb(...args);
     });
   };
   arm(id);
-  return id;
+  if (!__celld.__cell?.compat?.nodejsGlobalTimers) return id;
+  const timeout = new __NodeTimeout();
+  __timerHandles.set(timeout, {
+    id,
+    // Node's refresh(): restart the count from now, if still armed.
+    refresh: () => {
+      const armed = __timers.get(id);
+      if (armed === undefined) return;
+      __timer_cancel(armed);
+      arm(__timer_alloc());
+    },
+    ref: true,
+  });
+  return timeout;
 };
+class __NodeTimeout {
+  ref() { __timerHandles.get(this).ref = true; return this; }
+  unref() { __timerHandles.get(this).ref = false; return this; }
+  hasRef() { return __timerHandles.get(this).ref; }
+  refresh() { __timerHandles.get(this).refresh(); return this; }
+  close() { __clearTimer(this); return this; }
+  [Symbol.toPrimitive]() { return __timerHandles.get(this).id; }
+  [Symbol.dispose]() { __clearTimer(this); }
+}
+Object.defineProperty(__NodeTimeout, "name", { value: "Timeout" });
+globalThis.setTimeout = (cb, ms, ...a) => __startTimer(cb, ms, a, false);
+globalThis.setInterval = (cb, ms, ...a) => __startTimer(cb, ms, a, true);
 // One id space and one cancel, because a caller can cross the two.
 globalThis.clearTimeout = __clearTimer;
 globalThis.clearInterval = __clearTimer;
@@ -10939,7 +10964,107 @@ __celld.__zlibModule = {
   inflateSync: (data, _options) => __zlibSync("inflate", data),
   deflateRawSync: (data, _options) => __zlibSync("deflateRaw", data),
   inflateRawSync: (data, _options) => __zlibSync("inflateRaw", data),
+  unzipSync: (data, _options) => __zlibSync(__zlibUnzipMode(data), data),
+  crc32: (data, value = 0) => __zlibCrc32(data, value),
 };
+// Node's unzip detects the gzip magic and otherwise reads a zlib stream.
+const __zlibUnzipMode = (data) => {
+  const bytes = typeof data === "string" ? null : Buffer.from(data);
+  return bytes && bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b
+    ? "gunzip"
+    : "inflate";
+};
+let __zlibCrcTable = null;
+const __zlibCrc32 = (data, value) => {
+  if (__zlibCrcTable === null) {
+    __zlibCrcTable = new Int32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      __zlibCrcTable[n] = c;
+    }
+  }
+  const bytes = typeof data === "string" ? Buffer.from(data) : Buffer.from(
+    data.buffer ?? data, data.byteOffset ?? 0, data.byteLength);
+  let crc = ~value;
+  for (let i = 0; i < bytes.length; i++)
+    crc = __zlibCrcTable[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  return ~crc >>> 0;
+};
+// The callback forms run the same one-shot op and report on a later
+// microtask, as Node reports from its thread pool: never synchronously,
+// so `util.promisify` wraps them exactly as it wraps Node's.
+for (const [name, mode] of [
+  ["gzip", "gzip"], ["gunzip", "gunzip"], ["deflate", "deflate"],
+  ["inflate", "inflate"], ["deflateRaw", "deflateRaw"],
+  ["inflateRaw", "inflateRaw"], ["unzip", null],
+]) {
+  __celld.__zlibModule[name] = function (data, options, callback) {
+    if (typeof options === "function") callback = options;
+    if (typeof callback !== "function") {
+      const error = new TypeError(
+        'The "callback" argument must be of type function. Received ' +
+        (callback === undefined ? "undefined" : typeof callback));
+      error.code = "ERR_INVALID_ARG_TYPE";
+      throw error;
+    }
+    let result, failure = null;
+    try {
+      result = __zlibSync(mode ?? __zlibUnzipMode(data), data);
+    } catch (error) {
+      failure = error;
+    }
+    queueMicrotask(() =>
+      failure === null ? callback(null, result) : callback(failure));
+  };
+}
+// Streaming forms: a node:stream Transform over one native zlib stream
+// (the backend CompressionStream uses). Node's `unzip` stream and every
+// option other than the format are not supported; a destroyed stream
+// drops its native state.
+for (const [name, format, decompress] of [
+  ["Gzip", "gzip", false], ["Gunzip", "gzip", true],
+  ["Deflate", "deflate", false], ["Inflate", "deflate", true],
+  ["DeflateRaw", "deflate-raw", false], ["InflateRaw", "deflate-raw", true],
+]) {
+  __celld.__zlibModule["create" + name] = (options) => {
+    const { Transform } = process.getBuiltinModule("node:stream");
+    let id = __zlib_stream_new(format, decompress);
+    const release = () => {
+      if (id !== null) __zlib_stream_drop(id);
+      id = null;
+    };
+    return new Transform({
+      ...(options?.highWaterMark ? { highWaterMark: options.highWaterMark } : {}),
+      transform(chunk, encoding, done) {
+        try {
+          const bytes = typeof chunk === "string"
+            ? Buffer.from(chunk, encoding) : chunk;
+          const out = __zlib_stream_push(id, new Uint8Array(
+            bytes.buffer, bytes.byteOffset, bytes.byteLength));
+          done(null, out.byteLength ? Buffer.from(out) : undefined);
+        } catch (error) {
+          release();
+          done(error);
+        }
+      },
+      flush(done) {
+        try {
+          const out = __zlib_stream_end(id);
+          id = null;
+          done(null, out.byteLength ? Buffer.from(out) : undefined);
+        } catch (error) {
+          id = null;
+          done(error);
+        }
+      },
+      destroy(error, done) {
+        release();
+        done(error);
+      },
+    });
+  };
+}
 // A Node dependency reads a `process` field at module scope and passes it
 // straight to something that rejects `undefined` -- `dirname(process.execPath)`
 // is one such case. Workerd defines every field

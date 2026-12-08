@@ -1,4 +1,4 @@
-// Modified by ryuzcorp (ryuzcorp/celld): cross-isolate RPC stubs and streams; operator token for the internal listener; per-node Workers Cache API; tenant egress policy.
+// Modified by ryuzcorp (ryuzcorp/celld): cross-isolate RPC stubs and streams; operator token for the internal listener; per-node Workers Cache API; tenant egress policy; enable_nodejs_global_timers.
 // Copyright 2026 Deno Land Inc. Apache-2.0 license.
 
 #![warn(clippy::disallowed_methods, clippy::disallowed_types)]
@@ -312,5 +312,11 @@ pub fn worker_compat(metadata: &serde_json::Value) -> js::Compat {
         sqlite_vec: has_flag("sqlite_vec"),
         websocket_standard_binary_type: has_flag("websocket_standard_binary_type"),
         queue_json_messages: switch("queue_json_messages", "queue_v8_messages", "2024-03-18"),
+        // Implied by nodejs_compat on and after 2026-02-10 (workerd's
+        // `$impliedByAfterDate`), never by the date alone.
+        nodejs_global_timers: has_flag("enable_nodejs_global_timers")
+            || (!has_flag("no_nodejs_global_timers")
+                && (has_flag("nodejs_compat") || has_flag("nodejs_compat_v2"))
+                && date.is_some_and(|date| date >= "2026-02-10")),
     }
 }
