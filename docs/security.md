@@ -220,13 +220,38 @@ every hop: the initial request and each redirect hop match the entry
 only on its port, against the hop's full URL. A redirect to a bare IP
 literal matches only IP, CIDR, and IP:port entries — never a hostname
 entry, which cannot be resolved in that path — so allowlist redirect
-targets in one of those forms. The node refuses to boot when either
-variable is invalid.
+targets in one of those forms. The node refuses to boot when any of
+the variables is invalid.
+
+`CELLD_EGRESS=guarded` is the deny-list form of `public`, for a
+deployment whose internal services live on private addresses. Workers
+may dial public addresses and the private ranges — RFC 1918,
+carrier-grade NAT, and IPv6 unique-local, in any of the forms above —
+while loopback, link-local (the metadata address included),
+unspecified, multicast, and reserved addresses stay refused unless
+`CELLD_EGRESS_ALLOW` reopens them. `CELLD_EGRESS_DENY` then names what
+stays out of reach, as comma-separated CIDRs or IPs (any port),
+`ip:port` endpoints (`[ipv6]:port` for IPv6), or `*:port` and
+`*:low-high` port ranges, which refuse those ports on every non-public
+address:
+
+```sh
+CELLD_EGRESS=guarded CELLD_EGRESS_DENY='fd00:1::5,*:19081,*:19100-19199'
+```
+
+A deny entry wins over everything: neither the allowlist nor the
+container exemption below re-admits what it names. Deny entries take
+addresses, never hostnames, so the synchronous redirect check judges
+them as exactly as the connect-time check. `CELLD_EGRESS_DENY` is
+accepted only with `guarded`; the node refuses to boot on a deny list
+under `open` or `public`. Refusals name the mode
+(`...; CELLD_EGRESS=guarded`), and a deny refusal's reason is
+`denied by CELLD_EGRESS_DENY`.
 
 Enforcement happens on the resolved address at connect time: hostnames
 are resolved and filtered before the dial, every address is judged, and
 redirects re-check on every hop, so DNS rebinding and redirects cannot
-bypass the policy. In `public` mode tenant clients never use a proxy
+bypass the policy. In `public` and `guarded` modes tenant clients never use a proxy
 (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` are ignored): through a proxy
 the target would resolve with the proxy's DNS and redirect hops would
 expose only the proxy's address, so a proxied fetch cannot be policed.
