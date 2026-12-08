@@ -59,17 +59,19 @@ struct TestNode {
 }
 
 impl TestNode {
-    fn boot(app_project: &Path, echo_port: u16, proxy: &str) -> Self {
+    fn boot(app_project: &Path, proxy: &str, egress: &[(&str, String)]) -> Self {
         let port = free_port();
-        let mut child = Command::new(celld_binary())
+        let mut command = Command::new(celld_binary());
+        for (name, value) in egress {
+            command.env(name, value);
+        }
+        let mut child = command
             .arg("dev")
             .arg(app_project)
             .arg("--port")
             .arg(port.to_string())
             .arg("--no-watch")
             .arg("--logs")
-            .env("CELLD_EGRESS", "public")
-            .env("CELLD_EGRESS_ALLOW", format!("127.0.0.1:{echo_port}"))
             .env("CELLD_FETCH_TIMEOUT_S", "3")
             .env("HTTP_PROXY", proxy)
             .env("HTTPS_PROXY", proxy)
@@ -386,7 +388,14 @@ fn egress_policy_conformance() {
     let proxy = BlackholeProxy::start();
     let app_project = dir.path().join("app");
     copy_dir(&fixture_dir().join("app"), &app_project, echo.port);
-    let node = TestNode::boot(&app_project, echo.port, &proxy.url);
+    let node = TestNode::boot(
+        &app_project,
+        &proxy.url,
+        &[
+            ("CELLD_EGRESS", "public".to_string()),
+            ("CELLD_EGRESS_ALLOW", format!("127.0.0.1:{}", echo.port)),
+        ],
+    );
 
     // Control first: the allowlisted loopback port answers, proving the
     // node serves under `public`, the allowlist passes dials through,
@@ -456,4 +465,60 @@ fn egress_policy_conformance() {
     let ws = get_json(&node, "/ws-allowlisted");
     assert_eq!(ws["ok"], true, "{ws}");
     assert_eq!(ws["result"]["echo"], "hello-ws", "{ws}");
+}
+
+/// `CELLD_EGRESS=guarded` in the real binary: the private ranges pass
+/// through to TCP, the always-denied ranges stay refused and name the
+/// mode, the allowlist still reopens an always-denied endpoint, and a
+/// `CELLD_EGRESS_DENY` port range refuses on a non-public address.
+#[test]
+fn egress_guarded_conformance() {
+    let dir = tempfile::Builder::new()
+        .prefix("celld-egress-guarded-")
+        .tempdir()
+        .expect("tempdir");
+    let echo = EchoServer::start();
+    let proxy = BlackholeProxy::start();
+    let app_project = dir.path().join("app");
+    copy_dir(&fixture_dir().join("app"), &app_project, echo.port);
+    // The fixture's refused-loopback port is 9 (`CLOSED` in worker.js).
+    let node = TestNode::boot(
+        &app_project,
+        &proxy.url,
+        &[
+            ("CELLD_EGRESS", "guarded".to_string()),
+            ("CELLD_EGRESS_ALLOW", format!("127.0.0.1:{}", echo.port)),
+            ("CELLD_EGRESS_DENY", "*:9".to_string()),
+        ],
+    );
+
+    // Control: the allowlist reopens loopback on the echo port.
+    let allowed = get_json(&node, "/fetch-allowlisted");
+    assert_eq!(allowed["ok"], true, "{allowed}");
+    assert_eq!(allowed["result"]["status"], 200, "{allowed}");
+    assert_eq!(allowed["result"]["body"], "echo-ok", "{allowed}");
+
+    // A private address passes the policy: whatever the network does with
+    // it (it normally never routes, and the dial fails on TCP within the
+    // node's fetch timeout), the outcome never names the policy.
+    let private = get_json(&node, "/fetch-private");
+    assert_eq!(private["ok"], true, "{private}");
+    let message = private["result"]["message"].as_str().unwrap_or("");
+    assert!(!message.contains("egress policy"), "{private}");
+
+    // The always-denied ranges stay refused and the refusal names the mode.
+    assert_fetch_refused(&node, "/fetch-metadata", "169.254.169.254");
+    let metadata = get_json(&node, "/fetch-metadata");
+    let message = metadata["result"]["message"].as_str().unwrap_or("");
+    assert!(message.contains("CELLD_EGRESS=guarded"), "{metadata}");
+    assert_fetch_refused(&node, "/fetch-v6-loopback", "::1");
+
+    // The deny port range names itself.
+    assert_fetch_refused(&node, "/fetch-loopback", "127.0.0.1");
+    let loopback = get_json(&node, "/fetch-loopback");
+    let message = loopback["result"]["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("denied by CELLD_EGRESS_DENY"),
+        "{loopback}"
+    );
 }
