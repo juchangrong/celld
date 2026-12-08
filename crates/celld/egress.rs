@@ -21,6 +21,20 @@
 //! that port only), for example the object store endpoint a deployment
 //! keeps on a private address.
 //!
+//! `CELLD_EGRESS=guarded` is the deny-list form of `public`: it still
+//! refuses loopback, link-local (the metadata address included),
+//! unspecified, multicast, and reserved addresses, but lets Workers dial
+//! the private ranges — RFC 1918, carrier-grade NAT, and IPv6
+//! unique-local — so a deployment whose internal services live there
+//! needs no allowlist. `CELLD_EGRESS_DENY` then names what the operator
+//! keeps out of reach: CIDRs (any port), `ip:port` endpoints, and
+//! `*:port` or `*:low-high` port ranges, which refuse those ports on
+//! every non-public address (the node's own peer and relay ports, for
+//! example). A deny entry wins over everything else: the allowlist and
+//! the container exemption never re-admit what it names. Deny entries
+//! take addresses only, never hostnames, so every check — the
+//! synchronous redirect check included — judges them exactly.
+//!
 //! Enforcement happens on the resolved address at connect time, never on
 //! the hostname string, so DNS rebinding cannot bypass it:
 //!
@@ -104,6 +118,52 @@ pub enum EgressMode {
     /// Workers may dial public addresses plus the allowlist and this
     /// node's container endpoints.
     Public,
+    /// Workers may dial public and private addresses (RFC 1918, CGNAT,
+    /// IPv6 unique-local) except what `CELLD_EGRESS_DENY` names; the
+    /// always-denied ranges stay refused unless allowlisted.
+    Guarded,
+}
+
+impl std::fmt::Display for EgressMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            EgressMode::Open => "open",
+            EgressMode::Public => "public",
+            EgressMode::Guarded => "guarded",
+        })
+    }
+}
+
+/// One `CELLD_EGRESS_DENY` entry. Addresses only: a deny entry must be
+/// judged exactly on every path, including the redirect check, where no
+/// DNS is possible.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum DenyEntry {
+    /// A subnet (or bare IP, which parses as a host route): any port.
+    Subnet(Cidr),
+    /// One address on one port.
+    Endpoint { ip: IpAddr, port: u16 },
+    /// These ports on every non-public address.
+    Ports { low: u16, high: u16 },
+}
+
+impl DenyEntry {
+    /// Whether this entry refuses `ip` on `port`. Port 0 is the unpinned
+    /// resolver's port, which knows no destination: port-scoped entries
+    /// match it on every address they could match, so an unpinned
+    /// resolver fails closed on them, as it does on `host:port` allows.
+    fn matches(&self, ip: IpAddr, port: u16) -> bool {
+        match *self {
+            DenyEntry::Subnet(cidr) => cidr.contains(ip),
+            DenyEntry::Endpoint {
+                ip: addr,
+                port: deny,
+            } => addr == ip && (port == 0 || deny == port),
+            DenyEntry::Ports { low, high } => {
+                (port == 0 || (low..=high).contains(&port)) && denied_reason(ip).is_some()
+            }
+        }
+    }
 }
 
 /// One `CELLD_EGRESS_ALLOW` entry.
@@ -154,6 +214,7 @@ impl Cidr {
 pub struct EgressPolicy {
     mode: EgressMode,
     allow: Vec<AllowEntry>,
+    deny: Vec<DenyEntry>,
 }
 
 impl EgressMode {
@@ -161,8 +222,9 @@ impl EgressMode {
         match value {
             "open" => Ok(EgressMode::Open),
             "public" => Ok(EgressMode::Public),
+            "guarded" => Ok(EgressMode::Guarded),
             other => Err(format!(
-                "CELLD_EGRESS must be `open` or `public`, not {other:?}"
+                "CELLD_EGRESS must be `open`, `public`, or `guarded`, not {other:?}"
             )),
         }
     }
@@ -274,6 +336,102 @@ fn parse_allow_list(value: &str) -> Result<Vec<AllowEntry>, String> {
         .collect()
 }
 
+fn parse_deny_entry(text: &str) -> Result<DenyEntry, String> {
+    if text.contains('/') {
+        return parse_cidr(text).map(DenyEntry::Subnet);
+    }
+    if let Some(ports) = text.strip_prefix("*:") {
+        let (low, high) = match ports.split_once('-') {
+            Some((low, high)) => (parse_port(text, low)?, parse_port(text, high)?),
+            None => {
+                let port = parse_port(text, ports)?;
+                (port, port)
+            }
+        };
+        if low > high {
+            return Err(format!(
+                "{text:?} is not a port range: {low} is above {high}"
+            ));
+        }
+        return Ok(DenyEntry::Ports { low, high });
+    }
+    if let Ok(addr) = text.parse::<IpAddr>() {
+        let prefix = if addr.is_ipv4() { 32 } else { 128 };
+        return Ok(DenyEntry::Subnet(Cidr { addr, prefix }));
+    }
+    if let Ok(addr) = text.parse::<SocketAddr>() {
+        if addr.port() == 0 {
+            return Err(format!("{text:?} is not `ip:port`: the port must not be 0"));
+        }
+        return Ok(DenyEntry::Endpoint {
+            ip: addr.ip(),
+            port: addr.port(),
+        });
+    }
+    Err(format!(
+        "{text:?} is not a deny entry: use a CIDR, an IP, `ip:port` (`[ipv6]:port`), \
+         or `*:port`/`*:low-high`; hostnames are not accepted"
+    ))
+}
+
+fn parse_deny_list(value: &str) -> Result<Vec<DenyEntry>, String> {
+    if value.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    value
+        .split(',')
+        .map(|entry| {
+            let entry = entry.trim();
+            if entry.is_empty() {
+                return Err(
+                    "CELLD_EGRESS_DENY has an empty entry; remove the stray comma".to_string(),
+                );
+            }
+            parse_deny_entry(entry)
+        })
+        .collect()
+}
+
+/// Whether `ip` falls in a private range `guarded` lets Workers dial:
+/// RFC 1918, carrier-grade NAT, or IPv6 unique-local, in plain,
+/// IPv4-mapped, or transition-embedded form. Everything else
+/// [`denied_reason`] names stays denied in `guarded`.
+fn in_private_ranges(ip: IpAddr) -> bool {
+    fn v4(addr: Ipv4Addr) -> bool {
+        let o = addr.octets();
+        o[0] == 10
+            || o[0] == 172 && o[1] & 0xf0 == 16
+            || o[0] == 192 && o[1] == 168
+            || o[0] == 100 && o[1] & 0xc0 == 64
+    }
+    match ip {
+        IpAddr::V4(addr) => v4(addr),
+        IpAddr::V6(addr) => {
+            if let Some(mapped) = addr.to_ipv4_mapped() {
+                return v4(mapped);
+            }
+            let o = addr.octets();
+            if o[0] & 0xfe == 0xfc {
+                return true;
+            }
+            embedded_ipv4(&o).is_some_and(|embedded| v4(embedded.addr))
+        }
+    }
+}
+
+/// How the policy judges one address on one port before any exception
+/// is consulted.
+enum Judgement {
+    /// Dial it.
+    Pass,
+    /// Refused unless allowlisted or a container endpoint of this node.
+    Exemptable(&'static str),
+    /// Named by `CELLD_EGRESS_DENY`: refused, no exception applies.
+    Denied,
+}
+
+const DENY_REASON: &str = "denied by CELLD_EGRESS_DENY";
+
 impl EgressPolicy {
     /// Parse the policy from the environment. Unset `CELLD_EGRESS` means
     /// `open`; unset or empty `CELLD_EGRESS_ALLOW` means no exceptions.
@@ -290,14 +448,32 @@ impl EgressPolicy {
             Err(std::env::VarError::NotPresent) => None,
             Err(error) => return Err(format!("read CELLD_EGRESS_ALLOW: {error}")),
         };
-        Self::from_values(mode.as_deref(), allow.as_deref())
+        let deny = match std::env::var("CELLD_EGRESS_DENY") {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(error) => return Err(format!("read CELLD_EGRESS_DENY: {error}")),
+        };
+        Self::from_values_with_deny(mode.as_deref(), allow.as_deref(), deny.as_deref())
     }
 
     /// Parse the policy from the two variable values, `None` meaning
     /// unset. [`from_env`](Self::from_env) is the only production caller;
     /// tests call this directly so none of them touch the process
     /// environment.
+    #[cfg(test)]
     fn from_values(mode: Option<&str>, allow: Option<&str>) -> Result<Self, String> {
+        Self::from_values_with_deny(mode, allow, None)
+    }
+
+    /// Parse the policy from the three variable values. A deny list is
+    /// accepted only under `guarded`: `public` already refuses every
+    /// non-public address, and `open` would silently ignore it, so a
+    /// deny list anywhere else is a misconfiguration.
+    fn from_values_with_deny(
+        mode: Option<&str>,
+        allow: Option<&str>,
+        deny: Option<&str>,
+    ) -> Result<Self, String> {
         let mode = match mode {
             Some(value) => EgressMode::parse(value)?,
             None => EgressMode::Open,
@@ -306,7 +482,30 @@ impl EgressPolicy {
             Some(value) => parse_allow_list(value)?,
             None => Vec::new(),
         };
-        Ok(Self { mode, allow })
+        let deny = match deny {
+            Some(value) => parse_deny_list(value)?,
+            None => Vec::new(),
+        };
+        if !deny.is_empty() && mode != EgressMode::Guarded {
+            return Err(format!(
+                "CELLD_EGRESS_DENY needs CELLD_EGRESS=guarded, not {mode}"
+            ));
+        }
+        Ok(Self { mode, allow, deny })
+    }
+
+    /// Judge one address on one port: a deny entry refuses outright;
+    /// otherwise a public address passes, `guarded` passes the private
+    /// ranges, and every other non-public address needs an exception.
+    fn judge(&self, ip: IpAddr, port: u16) -> Judgement {
+        if self.deny.iter().any(|entry| entry.matches(ip, port)) {
+            return Judgement::Denied;
+        }
+        match denied_reason(ip) {
+            None => Judgement::Pass,
+            Some(_) if self.mode == EgressMode::Guarded && in_private_ranges(ip) => Judgement::Pass,
+            Some(reason) => Judgement::Exemptable(reason),
+        }
     }
 
     /// The process policy, parsed once. Fails closed: an invalid
@@ -340,6 +539,7 @@ pub struct EgressRefusal {
     pub host: String,
     pub ip: IpAddr,
     pub reason: &'static str,
+    pub mode: EgressMode,
 }
 
 impl std::fmt::Display for EgressRefusal {
@@ -351,14 +551,14 @@ impl std::fmt::Display for EgressRefusal {
         {
             write!(
                 f,
-                "egress policy refused {}: {}; CELLD_EGRESS=public",
-                self.ip, self.reason
+                "egress policy refused {}: {}; CELLD_EGRESS={}",
+                self.ip, self.reason, self.mode
             )
         } else {
             write!(
                 f,
-                "egress policy refused {} ({}): {}; CELLD_EGRESS=public",
-                self.host, self.ip, self.reason
+                "egress policy refused {} ({}): {}; CELLD_EGRESS={}",
+                self.host, self.ip, self.reason, self.mode
             )
         }
     }
@@ -683,6 +883,10 @@ impl EgressPolicy {
         self.allow
             .iter()
             .any(|entry| matches!(entry, AllowEntry::HostPort { .. }))
+            || self
+                .deny
+                .iter()
+                .any(|entry| !matches!(entry, DenyEntry::Subnet(_)))
     }
 
     /// The full verdict for one endpoint: public passes, denied passes
@@ -697,19 +901,21 @@ impl EgressPolicy {
         if self.is_open() {
             return Ok(());
         }
-        let Some(reason) = denied_reason(ip) else {
-            return Ok(());
+        let reason = match self.judge(ip, port) {
+            Judgement::Pass => return Ok(()),
+            Judgement::Denied => DENY_REASON,
+            Judgement::Exemptable(reason) => {
+                if self.allowlisted(ip, port).await || is_container_endpoint(ip, port) {
+                    return Ok(());
+                }
+                reason
+            }
         };
-        if self.allowlisted(ip, port).await {
-            return Ok(());
-        }
-        if is_container_endpoint(ip, port) {
-            return Ok(());
-        }
         Err(EgressRefusal {
             host: host.to_string(),
             ip,
             reason,
+            mode: self.mode,
         })
     }
 
@@ -727,26 +933,31 @@ impl EgressPolicy {
         if self.is_open() {
             return Ok(());
         }
-        let Some(reason) = denied_reason(ip) else {
-            return Ok(());
-        };
-        for entry in &self.allow {
-            match entry {
-                AllowEntry::Subnet(cidr) if cidr.contains(ip) => return Ok(()),
-                AllowEntry::HostPort {
-                    host: AllowHost::Ip(addr),
-                    port: allow,
-                } if *addr == ip && *allow == port => return Ok(()),
-                _ => {}
+        let reason = match self.judge(ip, port) {
+            Judgement::Pass => return Ok(()),
+            Judgement::Denied => DENY_REASON,
+            Judgement::Exemptable(reason) => {
+                for entry in &self.allow {
+                    match entry {
+                        AllowEntry::Subnet(cidr) if cidr.contains(ip) => return Ok(()),
+                        AllowEntry::HostPort {
+                            host: AllowHost::Ip(addr),
+                            port: allow,
+                        } if *addr == ip && *allow == port => return Ok(()),
+                        _ => {}
+                    }
+                }
+                if is_container_endpoint(ip, port) {
+                    return Ok(());
+                }
+                reason
             }
-        }
-        if is_container_endpoint(ip, port) {
-            return Ok(());
-        }
+        };
         Err(EgressRefusal {
             host: host.to_string(),
             ip,
             reason,
+            mode: self.mode,
         })
     }
 
@@ -766,17 +977,20 @@ impl EgressPolicy {
         let mut allowed = Vec::new();
         let mut refused: Option<EgressRefusal> = None;
         for ip in addrs {
-            let verdict = match denied_reason(ip) {
-                None => Ok(()),
-                Some(reason) => {
+            let refuse = |reason| EgressRefusal {
+                host: host.to_string(),
+                ip,
+                reason,
+                mode: self.mode,
+            };
+            let verdict = match self.judge(ip, port) {
+                Judgement::Pass => Ok(()),
+                Judgement::Denied => Err(refuse(DENY_REASON)),
+                Judgement::Exemptable(reason) => {
                     if self.allowlisted(ip, port).await || is_container_ip(ip) {
                         Ok(())
                     } else {
-                        Err(EgressRefusal {
-                            host: host.to_string(),
-                            ip,
-                            reason,
-                        })
+                        Err(refuse(reason))
                     }
                 }
             };
@@ -1096,19 +1310,27 @@ impl reqwest::dns::Resolve for EgressResolver {
             let mut allowed = Vec::new();
             let mut refused: Option<EgressRefusal> = None;
             for ip in addrs {
-                let verdict = match denied_reason(ip) {
+                let reason = match policy.judge(ip, port) {
+                    Judgement::Pass => None,
+                    Judgement::Denied => Some(DENY_REASON),
+                    Judgement::Exemptable(reason) => {
+                        if policy.allowlisted(ip, port).await || is_container_ip(ip) {
+                            None
+                        } else {
+                            Some(reason)
+                        }
+                    }
+                };
+                let verdict = match reason {
                     None => true,
                     Some(reason) => {
-                        if policy.allowlisted(ip, port).await || is_container_ip(ip) {
-                            true
-                        } else {
-                            refused.get_or_insert(EgressRefusal {
-                                host: host.clone(),
-                                ip,
-                                reason,
-                            });
-                            false
-                        }
+                        refused.get_or_insert(EgressRefusal {
+                            host: host.clone(),
+                            ip,
+                            reason,
+                            mode: policy.mode,
+                        });
+                        false
                     }
                 };
                 if verdict {
@@ -1224,6 +1446,7 @@ fn closed_policy() -> Arc<EgressPolicy> {
     Arc::new(EgressPolicy {
         mode: EgressMode::Public,
         allow: Vec::new(),
+        deny: Vec::new(),
     })
 }
 
@@ -1236,13 +1459,19 @@ mod tests {
         EgressPolicy {
             mode: EgressMode::Public,
             allow: parse_allow_list(allow).unwrap(),
+            deny: Vec::new(),
         }
+    }
+
+    fn guarded(allow: &str, deny: &str) -> EgressPolicy {
+        EgressPolicy::from_values_with_deny(Some("guarded"), Some(allow), Some(deny)).unwrap()
     }
 
     fn open() -> EgressPolicy {
         EgressPolicy {
             mode: EgressMode::Open,
             allow: Vec::new(),
+            deny: Vec::new(),
         }
     }
 
@@ -1809,6 +2038,7 @@ mod tests {
             host: "10.0.0.1".to_string(),
             ip: ip("10.0.0.1"),
             reason: "private addresses are blocked",
+            mode: EgressMode::Public,
         };
         assert_eq!(
             literal.to_string(),
@@ -1818,6 +2048,7 @@ mod tests {
             host: "evil.example".to_string(),
             ip: ip("10.0.0.1"),
             reason: "private addresses are blocked",
+            mode: EgressMode::Public,
         };
         assert!(named.to_string().contains("evil.example (10.0.0.1)"));
         let fetch = fetch_refusal_message(&named);
@@ -2140,5 +2371,235 @@ mod tests {
             "open mode proxies in absolute form: {head}"
         );
         fetch.abort();
+    }
+
+    #[test]
+    fn guarded_mode_parses_and_deny_needs_it() {
+        assert_eq!(EgressMode::parse("guarded").unwrap(), EgressMode::Guarded);
+        assert!(EgressPolicy::from_values_with_deny(Some("guarded"), None, None).is_ok());
+        assert!(
+            EgressPolicy::from_values_with_deny(Some("guarded"), None, Some("*:19100-19199"))
+                .is_ok()
+        );
+        for mode in [None, Some("open"), Some("public")] {
+            assert!(
+                EgressPolicy::from_values_with_deny(mode, None, Some("10.0.0.0/8")).is_err(),
+                "{mode:?} must refuse a deny list"
+            );
+        }
+        // An empty deny list is no deny list, whatever the mode.
+        assert!(EgressPolicy::from_values_with_deny(Some("public"), None, Some("")).is_ok());
+    }
+
+    #[test]
+    fn deny_list_accepts_addresses_and_port_ranges_only() {
+        let entries = parse_deny_list(
+            "10.0.0.0/8, fd00::/8, 192.0.2.7, ::1, 10.1.2.3:19101, [fd00::1]:19081, *:19081, *:19100-19199",
+        )
+        .unwrap();
+        assert_eq!(entries.len(), 8);
+        assert!(matches!(
+            entries[2],
+            DenyEntry::Subnet(Cidr { prefix: 32, .. })
+        ));
+        assert!(matches!(
+            entries[4],
+            DenyEntry::Endpoint { port: 19101, .. }
+        ));
+        assert!(matches!(
+            entries[5],
+            DenyEntry::Endpoint { port: 19081, .. }
+        ));
+        assert_eq!(
+            entries[6],
+            DenyEntry::Ports {
+                low: 19081,
+                high: 19081
+            }
+        );
+        assert_eq!(
+            entries[7],
+            DenyEntry::Ports {
+                low: 19100,
+                high: 19199
+            }
+        );
+        for bad in [
+            "host:80",
+            "rustfs",
+            "*",
+            "*:0",
+            "*:0-10",
+            "*:10-0",
+            "*:200-100",
+            "*:http",
+            "*:1-70000",
+            "10.0.0.1:0",
+            "10.0.0.0/33",
+            "10.0.0.1,",
+            ",,",
+        ] {
+            assert!(parse_deny_list(bad).is_err(), "{bad:?} must not parse");
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_passes_private_ranges_and_keeps_the_rest_denied() {
+        let policy = guarded("", "");
+        for addr in [
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+            "fd00::1",
+            "fdbd:dc01::1",
+            "::ffff:10.0.0.1",
+            "64:ff9b::a00:1",
+            "8.8.8.8",
+            "2001:4860::8888",
+        ] {
+            assert!(
+                policy.check_endpoint(addr, ip(addr), 443).await.is_ok(),
+                "{addr} must pass in guarded"
+            );
+        }
+        for addr in [
+            "127.0.0.1",
+            "::1",
+            "169.254.169.254",
+            "169.254.1.1",
+            "fe80::1",
+            "0.0.0.0",
+            "::",
+            "224.0.0.1",
+            "ff02::1",
+            "240.0.0.1",
+            "::ffff:127.0.0.1",
+            "64:ff9b::7f00:1",
+        ] {
+            let refusal = policy
+                .check_endpoint(addr, ip(addr), 443)
+                .await
+                .expect_err(addr);
+            assert!(
+                refusal.to_string().contains("CELLD_EGRESS=guarded"),
+                "{refusal}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_allowlist_still_reopens_the_always_denied_ranges() {
+        let policy = guarded("127.0.0.1:9000", "");
+        assert!(policy
+            .check_endpoint("127.0.0.1", ip("127.0.0.1"), 9000)
+            .await
+            .is_ok());
+        assert!(policy
+            .check_endpoint("127.0.0.1", ip("127.0.0.1"), 9001)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn deny_entries_refuse_and_win_over_the_allowlist() {
+        let policy = guarded(
+            "10.9.0.0/16,10.1.2.3:19101",
+            "10.9.8.7,10.1.2.3:19101,fd00:1::/32,*:19100-19199",
+        );
+        let deny = |addr: &str, port| {
+            let policy = &policy;
+            let addr = addr.to_string();
+            async move {
+                let refusal = policy
+                    .check_endpoint(&addr, ip(&addr), port)
+                    .await
+                    .expect_err(&addr);
+                assert_eq!(refusal.reason, DENY_REASON);
+            }
+        };
+        // A subnet entry: every port, even where the allowlist matches.
+        deny("10.9.8.7", 443).await;
+        deny("fd00:1::5", 80).await;
+        // An endpoint entry beats the identical allow entry.
+        deny("10.1.2.3", 19101).await;
+        // A port range: on every non-public address.
+        deny("10.200.0.1", 19100).await;
+        deny("fdbd:dc01::7", 19199).await;
+        deny("127.0.0.1", 19150).await;
+        // Outside the entries, guarded passes as usual.
+        assert!(policy
+            .check_endpoint("10.1.2.3", ip("10.1.2.3"), 443)
+            .await
+            .is_ok());
+        assert!(policy
+            .check_endpoint("10.200.0.1", ip("10.200.0.1"), 19200)
+            .await
+            .is_ok());
+        assert!(policy
+            .check_endpoint("fdbd::7", ip("fdbd::7"), 19099)
+            .await
+            .is_ok());
+        // A port range never touches public addresses.
+        assert!(policy
+            .check_endpoint("8.8.8.8", ip("8.8.8.8"), 19100)
+            .await
+            .is_ok());
+        // The synchronous redirect check judges deny entries exactly.
+        assert_eq!(
+            policy
+                .check_endpoint_sync("10.200.0.1", ip("10.200.0.1"), 19100)
+                .unwrap_err()
+                .reason,
+            DENY_REASON
+        );
+        assert!(policy
+            .check_endpoint_sync("10.200.0.1", ip("10.200.0.1"), 443)
+            .is_ok());
+        assert!(policy
+            .check_endpoint_sync("10.9.8.7", ip("10.9.8.7"), 443)
+            .is_err());
+    }
+
+    #[test]
+    fn port_scoped_deny_entries_need_a_pinned_client() {
+        assert!(!guarded("", "").has_port_scoped_entries());
+        assert!(!guarded("", "10.0.0.0/8,fd00::1").has_port_scoped_entries());
+        assert!(guarded("", "*:19081").has_port_scoped_entries());
+        assert!(guarded("", "10.0.0.1:80").has_port_scoped_entries());
+    }
+
+    #[tokio::test]
+    async fn resolver_judges_deny_ports_against_the_pin_and_fails_closed_unpinned() {
+        use reqwest::dns::Resolve;
+        set_test_dns("egress-guarded-1.test", vec![ip("fdbd:dc01::9")]);
+        let policy = Arc::new(guarded("", "*:19100-19199"));
+        let resolve = |pin: HopPort| {
+            let resolver = EgressResolver::new(policy.clone(), pin);
+            resolver.resolve(reqwest::dns::Name::from_str("egress-guarded-1.test").unwrap())
+        };
+        let addrs: Vec<SocketAddr> = resolve(HopPort::new(443)).await.unwrap().collect();
+        assert_eq!(addrs, vec![SocketAddr::new(ip("fdbd:dc01::9"), 0)]);
+        let Err(error) = resolve(HopPort::new(19101)).await else {
+            panic!("a denied port must be refused");
+        };
+        assert!(error.downcast_ref::<FetchRefused>().is_some());
+        assert!(resolve(HopPort::unpinned()).await.is_err());
+        clear_test_dns("egress-guarded-1.test");
+    }
+
+    #[tokio::test]
+    async fn check_host_drops_denied_addresses_and_keeps_the_rest() {
+        set_test_dns(
+            "egress-guarded-2.test",
+            vec![ip("10.9.8.7"), ip("10.9.8.8"), ip("127.0.0.1")],
+        );
+        let policy = guarded("", "10.9.8.7");
+        let addrs = policy
+            .check_host("egress-guarded-2.test", 443)
+            .await
+            .unwrap();
+        assert_eq!(addrs, vec![ip("10.9.8.8")]);
+        clear_test_dns("egress-guarded-2.test");
     }
 }
