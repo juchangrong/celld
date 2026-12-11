@@ -29,7 +29,7 @@ An unsupported feature that does not cause an error is a defect.
 | [R2](services/r2.md) | **Yes** |
 | Workers AI | **No** |
 | Vectorize | **No** |
-| Hyperdrive | **No** |
+| [Hyperdrive](#hyperdrive) | **Partial** — the binding only; the node operator supplies the connection |
 | Browser Rendering | **No** |
 | Email Workers | **No** |
 | [Python Workers](services/workers.md#python-workers) | **Partial** — `fetch` handlers on the Pyodide 0.28 runtime line |
@@ -200,6 +200,20 @@ celld provides an always-miss cache because it has no shared edge cache.
 - celld verifies a TLS server against its bundled Mozilla root store.
 - celld does not block the destination ports that Cloudflare blocks. The fleet
   network controls the egress policy.
+
+### [Hyperdrive](https://developers.cloudflare.com/hyperdrive/)
+
+- A `hyperdrive` entry needs `binding` and `id`. `localConnectionString` is
+  accepted and ignored; any other key is refused at deployment.
+- celld does not pool, cache, or proxy queries. The node reads the
+  connection for each `id` from `CELLD_HYPERDRIVE`, a JSON object keyed by
+  id whose values carry `host`, `port`, `user`, `password`, `database` and an
+  optional `scheme` (default `postgresql`). A node without an entry for a
+  declared id refuses to load the deployment.
+- `env.<binding>` is a frozen object with `connectionString`, `host`,
+  `port`, `user`, `password` and `database`. It has no `connect()` method:
+  dial it with a driver or with `connect()` from `cloudflare:sockets`, under
+  the node's egress policy.
 
 ### BroadcastChannel
 

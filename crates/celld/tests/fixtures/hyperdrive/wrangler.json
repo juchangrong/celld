@@ -1,0 +1,9 @@
+{
+  "name": "hyperdrive-app",
+  "main": "worker.js",
+  "compatibility_date": "2026-02-12",
+  "no_bundle": true,
+  "hyperdrive": [
+    { "binding": "DB", "id": "main", "localConnectionString": "postgres://ignored@localhost/ignored" }
+  ]
+}

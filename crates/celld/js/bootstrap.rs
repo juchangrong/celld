@@ -676,6 +676,13 @@ pub(super) fn build_env(scope: &mut v8::PinScope, config: &WorkerConfig) -> Resu
         for (name, value) in vars {
             lines.push_str(&format!("e[{:?}] = {:?};\n", name, value));
         }
+        // A Hyperdrive binding is a frozen plain object, as on Cloudflare:
+        // drivers read `connectionString` (or the parts) and dial it with
+        // `connect()`. The JSON comes from serde_json, so it is a valid
+        // JavaScript expression.
+        for (name, object) in &config.hyperdrive_bindings {
+            lines.push_str(&format!("e[{:?}] = Object.freeze({});\n", name, object));
+        }
         if let Some(name) = asset_binding {
             lines.push_str(&format!(
                 "e[{:?}] = __celld.__makeAssetsBinding({:?});\n",
