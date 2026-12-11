@@ -4077,6 +4077,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     version: "local".to_string(),
                     prefix: script_path.clone(),
                     asset_binding: None,
+                    hyperdrive_bindings: Vec::new(),
                     // A bare script has no wrangler config, so this names the
                     // loaders the way `CELLD_TEST_DO_CLASSES` names a class:
                     // a comma-separated list, because a config can declare

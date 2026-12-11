@@ -58,6 +58,7 @@ const SUPPORTED_KEYS: &[&str] = &[
     "workflows",
     "r2_buckets",
     "worker_loaders",
+    "hyperdrive",
     "containers",
     "no_bundle",
     "define",
@@ -548,6 +549,10 @@ impl Built {
                         format!("env.{name} (Worker Loader)"),
                         "Dynamic Workers".to_string(),
                     )),
+                    Some("hyperdrive") => {
+                        let id = binding.get("id").and_then(Value::as_str)?;
+                        Some((format!("env.{name} (Hyperdrive)"), id.to_string()))
+                    }
                     Some("plain_text") => Some((
                         format!("env.{name} (Text)"),
                         "Environment Variable".to_string(),
@@ -1882,6 +1887,44 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
             "name": binding,
         }));
     }
+    // `hyperdrive` names a database configuration by `id`. celld does not
+    // pool or proxy anything itself: the node operator supplies each id's
+    // connection parameters in `CELLD_HYPERDRIVE` (see fleet.rs), typically a
+    // local proxy that holds the real credentials, and the Worker sees them as
+    // `env.<binding>`. `localConnectionString` is wrangler-dev-only, so it is
+    // accepted and dropped; any other key is refused.
+    let hyperdrive = match object.get("hyperdrive") {
+        None => &[][..],
+        Some(Value::Array(entries)) => entries.as_slice(),
+        Some(_) => bail!("config `hyperdrive` must be an array"),
+    };
+    for entry in hyperdrive {
+        let Value::Object(entry) = entry else {
+            bail!("hyperdrive binding must be an object with `binding` and `id`");
+        };
+        let binding = entry
+            .get("binding")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("hyperdrive binding has no `binding` name"))?;
+        if !valid_binding(binding) {
+            bail!("invalid hyperdrive binding name: {binding:?}");
+        }
+        let id = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| anyhow!("hyperdrive binding {binding} has no `id`"))?;
+        for key in entry.keys() {
+            if !matches!(key.as_str(), "binding" | "id" | "localConnectionString") {
+                bail!("hyperdrive binding {binding} sets `{key}`, which celld does not support");
+            }
+        }
+        bindings.push(json!({
+            "type": "hyperdrive",
+            "name": binding,
+            "id": id,
+        }));
+    }
     let mut vars = BTreeMap::new();
     match object.get("vars") {
         None => {}
@@ -1947,7 +1990,8 @@ fn read_project(path: &Path, root: &Path, overrides: &VarOverrides) -> anyhow::R
             || service_count > 0
             || declared_vars
             || !r2_binding_names.is_empty()
-            || !worker_loaders.is_empty())
+            || !worker_loaders.is_empty()
+            || !hyperdrive.is_empty())
     {
         bail!("an asset-only project cannot declare Worker bindings");
     }
@@ -3047,6 +3091,58 @@ fn strip_jsonc(source: &str) -> String {
 #[cfg(all(test, celld_internal_tests))]
 mod deploy_contract {
     include!(env!("CELLD_INTERNAL_DEPLOY_TESTS"));
+}
+
+#[cfg(test)]
+mod hyperdrive_config_tests {
+    use super::*;
+
+    fn build_config(config: &str) -> anyhow::Result<Built> {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("wrangler.json"), config).unwrap();
+        std::fs::write(root.path().join("entry.js"), "export default {};\n").unwrap();
+        build(&Options {
+            config: Some(root.path().join("wrangler.json")),
+            bucket: None,
+            endpoint: None,
+            region: None,
+            dry_run: true,
+            json: false,
+            vars: VarOverrides::None,
+            local_images: false,
+        })
+    }
+
+    #[test]
+    fn hyperdrive_binding_keeps_only_name_and_id() {
+        let built = build_config(
+            r#"{"name": "hd", "main": "entry.js", "no_bundle": true,
+                "hyperdrive": [{"binding": "DB", "id": "abc", "localConnectionString": "postgres://x"}]}"#,
+        )
+        .unwrap();
+        let bindings = built.manifest.raw_metadata["bindings"].as_array().unwrap();
+        let binding = bindings
+            .iter()
+            .find(|b| b["type"] == "hyperdrive")
+            .expect("hyperdrive binding in the manifest");
+        assert_eq!(binding, &serde_json::json!({"type": "hyperdrive", "name": "DB", "id": "abc"}));
+    }
+
+    #[test]
+    fn hyperdrive_binding_refuses_unknown_keys_and_missing_id() {
+        for (config, needle) in [
+            (r#"{"name": "hd", "main": "entry.js", "no_bundle": true, "hyperdrive": [{"binding": "DB"}]}"#, "has no `id`"),
+            (r#"{"name": "hd", "main": "entry.js", "no_bundle": true, "hyperdrive": [{"binding": "DB", "id": "a", "caching": {}}]}"#, "`caching`"),
+            (r#"{"name": "hd", "main": "entry.js", "no_bundle": true, "hyperdrive": {"binding": "DB"}}"#, "must be an array"),
+            (r#"{"name": "hd", "main": "entry.js", "no_bundle": true, "vars": {"DB": "x"}, "hyperdrive": [{"binding": "DB", "id": "a"}]}"#, "declared by both"),
+        ] {
+            let error = match build_config(config) {
+                Ok(_) => panic!("{config} must be refused"),
+                Err(error) => format!("{error:?}"),
+            };
+            assert!(error.contains(needle), "{config}: {error}");
+        }
+    }
 }
 
 #[cfg(test)]

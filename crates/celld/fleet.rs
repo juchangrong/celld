@@ -896,6 +896,7 @@ async fn load_worker_at_pointer(
     let loader_bindings = bindings(&manifest, "worker_loader")
         .filter_map(|binding| binding.get("name")?.as_str().map(str::to_string))
         .collect();
+    let hyperdrive_bindings = hyperdrive_bindings(&manifest)?;
     let services = service_bindings(&manifest);
     let vars = worker_vars(&manifest);
     let compat = crate::worker_compat(&manifest.raw_metadata);
@@ -952,6 +953,7 @@ async fn load_worker_at_pointer(
         prefix,
         asset_binding,
         loader_bindings,
+        hyperdrive_bindings,
         assets,
         services,
         crons,
@@ -970,6 +972,9 @@ pub struct LoadedDeployment {
     /// `worker_loaders` config. A script reaches no loader that it does not
     /// declare, and each loader keeps a cache of its own loaded Workers.
     pub loader_bindings: Vec<String>,
+    /// `hyperdrive` bindings: (env name, the frozen object's JSON), resolved
+    /// from `CELLD_HYPERDRIVE` when the deployment loads.
+    pub hyperdrive_bindings: Vec<(String, String)>,
     pub assets: Option<crate::assets::AssetResolver>,
     pub services: Vec<(String, String, Option<String>)>,
     /// `triggers.crons` from the manifest, driving the reserved cron cell.
@@ -1011,6 +1016,106 @@ fn service_bindings(manifest: &Manifest) -> Vec<(String, String, Option<String>)
         .collect()
 }
 
+/// The connection parameters of every `hyperdrive` binding.
+///
+/// celld stores only a binding's `id` in the deployment; the node operator
+/// supplies what each id connects to in `CELLD_HYPERDRIVE`, a JSON object
+/// keyed by id whose values carry `host`, `port`, `user`, `password` and
+/// `database` (and optionally `scheme`, default `postgresql`). Keeping the
+/// credentials out of the deployment means a rotation needs no redeploy and
+/// the bucket never holds them. A binding whose id the variable does not name
+/// fails the load, as an unsupported binding does, instead of handing the
+/// Worker an object that cannot connect.
+fn hyperdrive_bindings(manifest: &Manifest) -> anyhow::Result<Vec<(String, String)>> {
+    let declared: Vec<(String, String)> = bindings(manifest, "hyperdrive")
+        .filter_map(|binding| {
+            Some((
+                binding.get("name")?.as_str()?.to_string(),
+                binding.get("id")?.as_str()?.to_string(),
+            ))
+        })
+        .collect();
+    if declared.is_empty() {
+        return Ok(Vec::new());
+    }
+    let raw = std::env::var("CELLD_HYPERDRIVE").map_err(|_| {
+        anyhow::anyhow!(
+            "the deployment declares a hyperdrive binding, but CELLD_HYPERDRIVE is not set on this node"
+        )
+    })?;
+    hyperdrive_objects(&declared, &raw)
+}
+
+pub(crate) fn hyperdrive_objects(
+    declared: &[(String, String)],
+    raw: &str,
+) -> anyhow::Result<Vec<(String, String)>> {
+    use serde_json::Value;
+    let configs: serde_json::Map<String, Value> = match serde_json::from_str(raw) {
+        Ok(Value::Object(map)) => map,
+        Ok(_) => anyhow::bail!("CELLD_HYPERDRIVE must be a JSON object keyed by hyperdrive id"),
+        Err(error) => anyhow::bail!("CELLD_HYPERDRIVE is not JSON: {error}"),
+    };
+    let mut out = Vec::with_capacity(declared.len());
+    for (name, id) in declared {
+        let Some(Value::Object(config)) = configs.get(id) else {
+            anyhow::bail!("CELLD_HYPERDRIVE has no entry for hyperdrive id {id:?} (binding {name})");
+        };
+        let text = |key: &str| -> anyhow::Result<String> {
+            config
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| anyhow::anyhow!("CELLD_HYPERDRIVE entry {id:?} has no string `{key}`"))
+        };
+        let host = text("host")?;
+        let user = text("user")?;
+        let password = text("password")?;
+        let database = text("database")?;
+        let port = config
+            .get("port")
+            .and_then(Value::as_u64)
+            .and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port > 0)
+            .ok_or_else(|| anyhow::anyhow!("CELLD_HYPERDRIVE entry {id:?} has no valid `port`"))?;
+        let scheme = config
+            .get("scheme")
+            .and_then(Value::as_str)
+            .unwrap_or("postgresql")
+            .to_string();
+        let host_part = if host.contains(':') { format!("[{host}]") } else { host.clone() };
+        let connection_string = format!(
+            "{scheme}://{}:{}@{host_part}:{port}/{}",
+            percent_encode(&user),
+            percent_encode(&password),
+            percent_encode(&database),
+        );
+        let object = serde_json::json!({
+            "connectionString": connection_string,
+            "host": host,
+            "port": port,
+            "user": user,
+            "password": password,
+            "database": database,
+        });
+        out.push((name.clone(), object.to_string()));
+    }
+    Ok(out)
+}
+
+/// RFC 3986 userinfo/path escaping: everything but unreserved characters.
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 fn worker_vars(manifest: &Manifest) -> Vec<(String, String)> {
     bindings(manifest, "plain_text")
         .filter_map(|binding| {
@@ -1020,4 +1125,35 @@ fn worker_vars(manifest: &Manifest) -> Vec<(String, String)> {
             ))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod hyperdrive_tests {
+    use super::hyperdrive_objects;
+
+    #[test]
+    fn hyperdrive_object_escapes_the_connection_string() {
+        let declared = vec![("DB".to_string(), "d0".to_string())];
+        let raw = r#"{"d0": {"host": "::1", "port": 19070, "user": "u:1", "password": "p@ss w", "database": "my db"}}"#;
+        let objects = hyperdrive_objects(&declared, raw).unwrap();
+        let object: serde_json::Value = serde_json::from_str(&objects[0].1).unwrap();
+        assert_eq!(objects[0].0, "DB");
+        assert_eq!(object["connectionString"], "postgresql://u%3A1:p%40ss%20w@[::1]:19070/my%20db");
+        assert_eq!(object["port"], 19070);
+    }
+
+    #[test]
+    fn hyperdrive_object_refuses_missing_or_bad_entries() {
+        let declared = vec![("DB".to_string(), "d0".to_string())];
+        for (raw, needle) in [
+            ("{}", "no entry for hyperdrive id"),
+            ("[]", "JSON object"),
+            ("nope", "not JSON"),
+            (r#"{"d0": {"host": "h", "port": 0, "user": "u", "password": "p", "database": "d"}}"#, "valid `port`"),
+            (r#"{"d0": {"host": "h", "port": 1, "user": "u", "database": "d"}}"#, "`password`"),
+        ] {
+            let error = hyperdrive_objects(&declared, raw).unwrap_err().to_string();
+            assert!(error.contains(needle), "{raw}: {error}");
+        }
+    }
 }
