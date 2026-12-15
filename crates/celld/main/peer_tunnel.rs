@@ -242,9 +242,12 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
                 request_id: control.request_id,
                 capacity_handoff: control.capacity_handoff,
             };
+            let scope = control.scope.clone();
             let outcome = dispatch_forwarded_fetch(app.clone(), control.scope, fetch, body).await;
             let (target, worker_headers) = match outcome {
-                ForwardedFetchOutcome::Reply(reply) => return Ok(reply),
+                ForwardedFetchOutcome::Reply(reply) => {
+                    return Ok(log_body_failure(reply, scope, control.request_id));
+                }
                 ForwardedFetchOutcome::WebSocket { target, headers } => (target, headers),
             };
             let Some((accept, upgrade)) = client_upgrade else {
@@ -297,10 +300,104 @@ async fn serve_do(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
             Ok(peer_response(answer))
         }
     });
-    let _ = hyper::server::conn::http1::Builder::new()
+    let served = hyper::server::conn::http1::Builder::new()
         .serve_connection(upgraded, service)
         .with_upgrades()
         .await;
+    log_tunnel_end("do", served);
+}
+
+/// Logs a tunneled reply whose body fails. hyper writes the head with the
+/// first body frame, so a body that fails before its first frame closes the
+/// inner connection with no head at all: node A sees only "connection closed
+/// before message completed" and reports the owner unreachable. This line is
+/// the only record, on the node that ran the handler, of what failed.
+fn log_body_failure(
+    reply: HttpReply,
+    scope: String,
+    request_id: Option<celld::js::RequestId>,
+) -> HttpReply {
+    let status = reply.status().as_u16();
+    reply.map(move |body| {
+        let mut started = false;
+        let mut logged = false;
+        BodyExt::boxed_unsync(TrackedBody {
+            inner: body,
+            on_frame: Box::new(move |frame: Result<(), &std::io::Error>| match frame {
+                Ok(()) => started = true,
+                Err(error) if !logged => {
+                    logged = true;
+                    tracing::warn!(
+                        event = "peer_tunnel_body_failed",
+                        %scope,
+                        request_id = request_id.map(celld::js::request_id_string).unwrap_or_default(),
+                        status,
+                        before_first_frame = !started,
+                        error = %error,
+                        "a tunneled Durable Object reply body failed; the caller sees the owner unreachable when it failed before its first frame"
+                    );
+                }
+                Err(_) => {}
+            }),
+        })
+    })
+}
+
+/// Told of each frame a [`TrackedBody`] yields: `Ok` for data, `Err` for a failure.
+type FrameObserver = Box<dyn FnMut(Result<(), &std::io::Error>) + Send>;
+
+/// A body that reports each frame it yields to `on_frame`.
+struct TrackedBody {
+    inner: UnsyncBoxBody<Bytes, std::io::Error>,
+    on_frame: FrameObserver,
+}
+
+impl Body for TrackedBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, std::io::Error>>> {
+        let polled = std::pin::Pin::new(&mut self.inner).poll_frame(cx);
+        match &polled {
+            std::task::Poll::Ready(Some(Ok(_))) => (self.on_frame)(Ok(())),
+            std::task::Poll::Ready(Some(Err(error))) => (self.on_frame)(Err(error)),
+            _ => {}
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// Logs how an inner tunnel connection ended when it did not end cleanly.
+/// A peer that closes an idle pooled tunnel ends it cleanly; anything else
+/// (a reply body that failed, a malformed inner request) used to vanish here.
+fn log_tunnel_end(kind: &'static str, served: Result<(), hyper::Error>) {
+    let Err(error) = served else { return };
+    let mut cause = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(next) = source {
+        cause.push_str(": ");
+        cause.push_str(&next.to_string());
+        source = next.source();
+    }
+    tracing::warn!(
+        event = "peer_tunnel_connection_failed",
+        kind,
+        incomplete = error.is_incomplete_message(),
+        user = error.is_user(),
+        %cause,
+        "a peer tunnel's inner connection ended with an error"
+    );
 }
 
 type TunnelSender = hyper::client::conn::http1::SendRequest<TunnelBody>;
@@ -602,9 +699,10 @@ async fn serve_rpc(upgraded: hyper::upgrade::Upgraded, app: AppHandle) {
             Ok(reply)
         }
     });
-    let _ = hyper::server::conn::http1::Builder::new()
+    let served = hyper::server::conn::http1::Builder::new()
         .serve_connection(upgraded, service)
         .await;
+    log_tunnel_end("rpc", served);
 }
 
 /// Node A: one RPC through the pooled rpc tunnel.
