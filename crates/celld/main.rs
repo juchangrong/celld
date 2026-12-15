@@ -134,6 +134,17 @@ fn record_connection_error(
         return;
     }
     let reported = CONNECTION_ERRORS_REPORTED.swap(total, Ordering::Relaxed);
+    // hyper's own message names only the kind ("error from user's Body
+    // stream"); what actually failed is in its source chain.
+    let mut detail = String::new();
+    let mut source = std::error::Error::source(error);
+    while let Some(next) = source {
+        if !detail.is_empty() {
+            detail.push_str(": ");
+        }
+        detail.push_str(&next.to_string());
+        source = next.source();
+    }
     tracing::warn!(
         event = "http_connection_failures",
         total,
@@ -143,6 +154,7 @@ fn record_connection_error(
         surface = surface.name(),
         ?peer,
         %error,
+        %detail,
         "HTTP connections failed"
     );
 }
