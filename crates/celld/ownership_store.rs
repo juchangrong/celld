@@ -100,6 +100,11 @@ fn capacity_claim_ms(sample_ms: u64) -> u64 {
 struct CapacitySample {
     started_ms: u64,
     leases: Vec<Box<RawValue>>,
+    /// The claimant whose refresh wrote this sample. A refresher whose final
+    /// write failed ambiguously reads the key back and recognises its own
+    /// sample by it. Absent in samples written by older releases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresher: Option<String>,
 }
 
 impl CapacitySample {
@@ -137,8 +142,37 @@ enum CapacitySampleWire {
         expires_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         previous: Option<CapacitySample>,
+        /// This node's id and a random suffix, fresh for every claim. A
+        /// claimant whose write failed ambiguously reads the key back and
+        /// knows from it whether its claim landed. Older releases neither
+        /// write nor read it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claimant: Option<String>,
     },
     Ready(CapacitySample),
+}
+
+/// One pass of the shared sample read.
+enum SamplePass {
+    Read((u64, Vec<CapacityPeer>)),
+    /// Another node's claim or sample replaced the record this pass read.
+    Lost,
+    /// The claim failed without a clean answer, and the record still holds
+    /// what this pass read: the store refused the write under contention,
+    /// as some stores answer 429 instead of 412, or it never arrived.
+    Contended,
+}
+
+/// The longest wait before a contended claim is tried again.
+const CAPACITY_CONTENTION_WAIT_CAP_MS: u64 = 500;
+
+/// How long to wait before claiming again after a contended claim: random,
+/// up to a tenth of the interval and at most
+/// `CAPACITY_CONTENTION_WAIT_CAP_MS`, so nodes whose ticks are aligned do
+/// not collide again at once.
+fn capacity_contention_wait_ms(sample_ms: u64, draw: u64) -> u64 {
+    let cap = (sample_ms / 10).min(CAPACITY_CONTENTION_WAIT_CAP_MS);
+    draw % cap.saturating_add(1)
 }
 
 impl NodeLeaseWire {
@@ -407,6 +441,9 @@ pub struct BucketOwnership {
     /// interval in production. Placement and recruitment read the sample
     /// through it so a burst of either costs one GET each, not a fleet scan.
     fleet_sample_ms: u64,
+    /// Stands in for the random draw of the wait after a contended claim.
+    #[cfg(test)]
+    contention_draw: Option<u64>,
     /// A deterministic execution must not publish ambient process telemetry into
     /// its authoritative store. The override leaves the simulated clock and
     /// the live Actor counters load-bearing.
@@ -521,6 +558,8 @@ impl BucketOwnership {
             live: Arc::new(LiveLoad::default()),
             lease_ttl_ms: 0,
             fleet_sample_ms: 5_000,
+            #[cfg(test)]
+            contention_draw: None,
             #[cfg(all(test, celld_internal_tests))]
             ambient_load_override: None,
             own_log: std::sync::Mutex::new((0, None)),
@@ -777,34 +816,72 @@ impl BucketOwnership {
         // for hours, so the race is the common case, not the exception: on
         // the 2026-09-05 fleet two of three nodes lost it every other tick
         // and closed their format gate each time.
-        for attempt in 0..2 {
-            match self.read_or_claim_capacity_sample(sample_ms).await? {
-                Some(peers) => return Ok(peers),
-                None if attempt == 0 => continue,
-                None => anyhow::bail!("another node claimed the fleet sample refresh"),
+        //
+        // A claim the store refused without a clean 412 left the record as it
+        // was, so the second attempt would meet the same race at once. It
+        // waits a random fraction of the interval first.
+        match self.read_or_claim_capacity_sample(sample_ms).await? {
+            SamplePass::Read(peers) => return Ok(peers),
+            SamplePass::Lost => {}
+            SamplePass::Contended => {
+                let wait_ms = capacity_contention_wait_ms(sample_ms, self.contention_draw());
+                crate::asyncrt::sleep(std::time::Duration::from_millis(wait_ms)).await;
             }
         }
-        unreachable!("the attempt loop returns or bails")
+        match self.read_or_claim_capacity_sample(sample_ms).await? {
+            SamplePass::Read(peers) => Ok(peers),
+            SamplePass::Lost => anyhow::bail!("another node claimed the fleet sample refresh"),
+            SamplePass::Contended => {
+                anyhow::bail!("the store refused the fleet sample claim under contention twice")
+            }
+        }
     }
 
-    /// One pass of `read_shared_capacity_peers`: `Ok(None)` when another
-    /// node won the claim in the same instant.
-    async fn read_or_claim_capacity_sample(
-        &self,
-        sample_ms: u64,
-    ) -> anyhow::Result<Option<(u64, Vec<CapacityPeer>)>> {
+    fn contention_draw(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(draw) = self.contention_draw {
+            return draw;
+        }
+        rand::RngCore::next_u64(&mut crate::asyncrt::rng("capacity_contention"))
+    }
+
+    /// A fresh claimant id: this node and 64 random bits.
+    fn capacity_claimant(&self) -> String {
+        let suffix = rand::RngCore::next_u64(&mut crate::asyncrt::rng("capacity_claimant"));
+        format!("{}:{suffix:016x}", self.node)
+    }
+
+    /// Reads the sample record back after a write to it failed without a
+    /// clean answer. `None` when the read failed too.
+    async fn reread_capacity_sample(&self) -> Option<Option<(CapacitySampleWire, String)>> {
+        match load_json::<CapacitySampleWire>(&self.bucket, CAPACITY_SAMPLE_KEY).await {
+            Ok(record) => Some(record),
+            Err(error) => {
+                tracing::info!(
+                    event = "fleet_sample_reread_failed",
+                    error = format!("{error:#}"),
+                    "could not read the fleet sample back after an ambiguous write"
+                );
+                None
+            }
+        }
+    }
+
+    /// One pass of `read_shared_capacity_peers`.
+    async fn read_or_claim_capacity_sample(&self, sample_ms: u64) -> anyhow::Result<SamplePass> {
         let current = load_json::<CapacitySampleWire>(&self.bucket, CAPACITY_SAMPLE_KEY).await?;
         let now = now_ms();
         let (token, previous) = match current {
             Some((CapacitySampleWire::Ready(sample), _))
                 if sample.age_ms(now).is_some_and(|age| age < sample_ms) =>
             {
-                return sample.taken().map(Some);
+                return sample.taken().map(SamplePass::Read);
             }
             Some((
                 CapacitySampleWire::Refreshing {
                     expires_ms,
                     previous,
+                    ..
                 },
                 _,
             )) if expires_ms > now => {
@@ -826,7 +903,7 @@ impl BucketOwnership {
                             .age_ms(now)
                             .is_some_and(|age| age < CAPACITY_PREVIOUS_INTERVALS * sample_ms) =>
                     {
-                        sample.taken().map(Some)
+                        sample.taken().map(SamplePass::Read)
                     }
                     _ => anyhow::bail!("the fleet sample is being refreshed"),
                 };
@@ -838,20 +915,42 @@ impl BucketOwnership {
             None => (None, None),
         };
         let expires_ms = now.saturating_add(capacity_claim_ms(sample_ms));
+        let claimant = self.capacity_claimant();
         let claim = CapacitySampleWire::Refreshing {
             expires_ms,
             previous: previous.clone(),
+            claimant: Some(claimant.clone()),
         };
-        let Some(claim_token) = self
+        let claim_token = match self
             .bucket
             .put_cas(
                 CAPACITY_SAMPLE_KEY,
                 serde_json::to_vec(&claim)?,
                 token.as_deref(),
             )
-            .await?
-        else {
-            return Ok(None);
+            .await
+        {
+            Ok(Some(claim_token)) => claim_token,
+            Ok(None) => return Ok(SamplePass::Lost),
+            // The write may or may not have landed. Read the key back: our
+            // own claim means we hold it, another node's record means we
+            // lost as cleanly as on a 412, and the record this pass read
+            // means the store refused the write.
+            Err(error) => match self.reread_capacity_sample().await {
+                Some(Some((
+                    CapacitySampleWire::Refreshing {
+                        claimant: Some(found),
+                        ..
+                    },
+                    found_token,
+                ))) if found == claimant => found_token,
+                Some(Some((_, found_token))) if token.as_deref() == Some(found_token.as_str()) => {
+                    return Ok(SamplePass::Contended);
+                }
+                Some(None) if token.is_none() => return Ok(SamplePass::Contended),
+                Some(_) => return Ok(SamplePass::Lost),
+                None => return Err(error),
+            },
         };
         anyhow::ensure!(
             now_ms() < expires_ms,
@@ -886,8 +985,9 @@ impl BucketOwnership {
                 // reader then claims again at once instead of every node
                 // waiting out the claim with a closed gate.
                 if let Some(previous) = previous {
+                    let (started_ms, refresher) = (previous.started_ms, previous.refresher.clone());
                     let restored = CapacitySampleWire::Ready(previous);
-                    let _ = self
+                    let write = self
                         .bucket
                         .put_cas(
                             CAPACITY_SAMPLE_KEY,
@@ -895,21 +995,51 @@ impl BucketOwnership {
                             Some(&claim_token),
                         )
                         .await;
+                    if let Err(restore_error) = write {
+                        let restored = matches!(
+                            self.reread_capacity_sample().await,
+                            Some(Some((CapacitySampleWire::Ready(found), _)))
+                                if found.started_ms == started_ms && found.refresher == refresher
+                        );
+                        if !restored {
+                            tracing::info!(
+                                event = "fleet_sample_restore_failed",
+                                error = format!("{restore_error:#}"),
+                                "the previous fleet sample was not given back under the claim"
+                            );
+                        }
+                    }
                 }
                 return Err(error);
             }
         };
-        let sample = CapacitySample { started_ms, leases };
+        let sample = CapacitySample {
+            started_ms,
+            leases,
+            refresher: Some(claimant.clone()),
+        };
         // An expired refresher can finish after its successor. Matching the
         // claim token prevents it from overwriting that successor's sample.
-        self.bucket
+        match self
+            .bucket
             .put_cas(
                 CAPACITY_SAMPLE_KEY,
                 serde_json::to_vec(&CapacitySampleWire::Ready(sample.clone()))?,
                 Some(&claim_token),
             )
-            .await?
-            .context("the fleet sample refresh claim was replaced")?;
+            .await
+        {
+            Ok(written) => {
+                written.context("the fleet sample refresh claim was replaced")?;
+            }
+            // An ambiguous answer to a write that did land leaves our own
+            // sample on the key; anything else keeps the error.
+            Err(error) => match self.reread_capacity_sample().await {
+                Some(Some((CapacitySampleWire::Ready(found), _)))
+                    if found.refresher.as_deref() == Some(claimant.as_str()) => {}
+                _ => return Err(error),
+            },
+        }
         let now = now_ms();
         anyhow::ensure!(
             now < expires_ms && sample.age_ms(now).is_some_and(|age| age < sample_ms),
@@ -921,7 +1051,7 @@ impl BucketOwnership {
             elapsed_ms = now.saturating_sub(started_ms),
             "refreshed the shared fleet sample"
         );
-        sample.taken().map(Some)
+        sample.taken().map(SamplePass::Read)
     }
 
     /// Publish a cell as unowned, keeping its epoch.
@@ -1287,5 +1417,372 @@ pub(crate) fn process_load(live: &LiveLoad) -> NodeLoadWire {
         // Published each renewal, so a peer sees a start or stop within a
         // renewal and a sample refresh. Empty on a node with no engine.
         container_instances: crate::container::running_instances_by_class(),
+    }
+}
+
+#[cfg(all(test, not(celld_internal_tests)))]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+mod capacity_sample_tests {
+    use super::*;
+    use crate::bucket::StorageBackend;
+    use futures_util::stream::BoxStream;
+    use object_store::memory::InMemory;
+    use object_store::path::Path;
+    use object_store::{
+        GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+    use std::collections::VecDeque;
+    use std::time::{Duration, Instant};
+
+    const SAMPLE_MS: u64 = 5_000;
+
+    /// What one conditional write of the sample key does.
+    #[derive(Debug)]
+    enum Fault {
+        /// Answers as the store would.
+        Pass,
+        /// Writes, then answers an error that is not a clean rejection.
+        WriteThenFail,
+        /// Answers that error without writing.
+        Fail,
+        /// Another node's record lands, then the same error.
+        OtherThenFail(Vec<u8>),
+    }
+
+    /// An in-memory store that injects faults into writes of the sample key
+    /// and logs every read and write of it.
+    #[derive(Debug, Default)]
+    struct FaultyStore {
+        inner: InMemory,
+        faults: Mutex<VecDeque<Fault>>,
+        log: Mutex<Vec<(Instant, &'static str)>>,
+    }
+
+    impl std::fmt::Display for FaultyStore {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("FaultyStore")
+        }
+    }
+
+    impl FaultyStore {
+        fn note(&self, what: &'static str) {
+            self.log.lock().unwrap().push((Instant::now(), what));
+        }
+
+        fn ops(&self) -> Vec<&'static str> {
+            self.log.lock().unwrap().iter().map(|(_, op)| *op).collect()
+        }
+    }
+
+    fn injected() -> object_store::Error {
+        object_store::Error::Generic {
+            store: "FaultyStore",
+            source: "429 Too Many Requests: too many concurrency update cas conflict".into(),
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for FaultyStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            if location.as_ref() == CAPACITY_SAMPLE_KEY {
+                self.note("put");
+                let fault = self.faults.lock().unwrap().pop_front();
+                match fault.unwrap_or(Fault::Pass) {
+                    Fault::Pass => {}
+                    Fault::WriteThenFail => {
+                        self.inner.put_opts(location, payload, opts).await?;
+                        return Err(injected());
+                    }
+                    Fault::Fail => return Err(injected()),
+                    Fault::OtherThenFail(body) => {
+                        self.inner.put(location, body.into()).await?;
+                        return Err(injected());
+                    }
+                }
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            if location.as_ref() == CAPACITY_SAMPLE_KEY {
+                self.note("get");
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        async fn delete(&self, location: &Path) -> object_store::Result<()> {
+            self.inner.delete(location).await
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+            self.inner.copy(from, to).await
+        }
+
+        async fn copy_if_not_exists(&self, from: &Path, to: &Path) -> object_store::Result<()> {
+            self.inner.copy_if_not_exists(from, to).await
+        }
+    }
+
+    /// `asyncrt::sleep` reads the process domain's clock, so the domain has
+    /// to exist. Its runtime is never used to spawn here.
+    fn install_domain() {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            let runtime = Box::leak(Box::new(
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap(),
+            ));
+            crate::asyncrt::set_host_handle(runtime.handle().clone());
+        });
+    }
+
+    fn sample_json(started_ms: u64, refresher: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "started_ms": started_ms,
+            "leases": [{ "node": "node-z", "expires_ms": started_ms + 60_000 }],
+            "refresher": refresher,
+        })
+    }
+
+    /// A fleet of one live node whose shared sample is stale, so the next
+    /// read claims a refresh.
+    async fn stale_fleet(faults: Vec<Fault>) -> (Arc<FaultyStore>, BucketOwnership) {
+        install_domain();
+        let store = Arc::new(FaultyStore::default());
+        let lease = serde_json::json!({ "node": "node-a", "expires_ms": now_ms() + 60_000 });
+        store
+            .inner
+            .put(
+                &Path::from("nodes/node-a.json"),
+                serde_json::to_vec(&lease).unwrap().into(),
+            )
+            .await
+            .unwrap();
+        let stale = serde_json::json!({ "ready": sample_json(now_ms() - 60_000, None) });
+        store
+            .inner
+            .put(
+                &Path::from(CAPACITY_SAMPLE_KEY),
+                serde_json::to_vec(&stale).unwrap().into(),
+            )
+            .await
+            .unwrap();
+        *store.faults.lock().unwrap() = faults.into();
+        let bucket = || {
+            Bucket::with_stores(
+                store.clone(),
+                store.clone(),
+                StorageBackend::S3,
+                "test".to_string(),
+                String::new(),
+            )
+        };
+        let ownership =
+            BucketOwnership::new(bucket(), bucket(), "node-a".to_string(), String::new())
+                .with_fleet_sample_ms(SAMPLE_MS);
+        (store, ownership)
+    }
+
+    async fn record(ownership: &BucketOwnership) -> CapacitySampleWire {
+        load_json::<CapacitySampleWire>(&ownership.bucket, CAPACITY_SAMPLE_KEY)
+            .await
+            .unwrap()
+            .unwrap()
+            .0
+    }
+
+    fn ours(refresher: Option<&str>) -> bool {
+        refresher.is_some_and(|r| r.starts_with("node-a:"))
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_errs_but_wrote_is_held() {
+        let (store, ownership) = stale_fleet(vec![Fault::WriteThenFail]).await;
+        let (_, peers) = ownership
+            .read_shared_capacity_peers(SAMPLE_MS)
+            .await
+            .unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].node, "node-a");
+        // One claim, the readback, then the sample: no second claim.
+        assert_eq!(store.ops(), ["get", "put", "get", "put"]);
+        match record(&ownership).await {
+            CapacitySampleWire::Ready(sample) => assert!(ours(sample.refresher.as_deref())),
+            CapacitySampleWire::Refreshing { .. } => panic!("the refresh did not finish"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_errs_without_writing_is_tried_again() {
+        let (store, mut ownership) = stale_fleet(vec![Fault::Fail]).await;
+        ownership.contention_draw = Some(0);
+        let (_, peers) = ownership
+            .read_shared_capacity_peers(SAMPLE_MS)
+            .await
+            .unwrap();
+        assert_eq!(peers[0].node, "node-a");
+        assert_eq!(store.ops(), ["get", "put", "get", "get", "put", "put"]);
+    }
+
+    #[tokio::test]
+    async fn a_claim_that_errs_after_another_node_claimed_is_lost() {
+        let previous = sample_json(now_ms() - 1_000, Some("node-b:1"));
+        let other = serde_json::json!({
+            "refreshing": {
+                "expires_ms": now_ms() + 15_000,
+                "previous": previous,
+                "claimant": "node-b:2",
+            }
+        });
+        let (store, mut ownership) = stale_fleet(vec![Fault::OtherThenFail(
+            serde_json::to_vec(&other).unwrap(),
+        )])
+        .await;
+        // A lost claim does not wait; a wait would show in the timing below.
+        ownership.contention_draw = Some(400);
+        let started = Instant::now();
+        let (_, peers) = ownership
+            .read_shared_capacity_peers(SAMPLE_MS)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_millis(400));
+        // The second pass reads the other node's displaced sample.
+        assert_eq!(peers[0].node, "node-z");
+        assert_eq!(store.ops(), ["get", "put", "get", "get"]);
+        match record(&ownership).await {
+            CapacitySampleWire::Refreshing { claimant, .. } => {
+                assert_eq!(claimant.as_deref(), Some("node-b:2"))
+            }
+            CapacitySampleWire::Ready(_) => panic!("the other node's claim was replaced"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_second_attempt_waits_after_contention() {
+        let (store, mut ownership) = stale_fleet(vec![Fault::Fail]).await;
+        ownership.contention_draw = Some(200);
+        ownership
+            .read_shared_capacity_peers(SAMPLE_MS)
+            .await
+            .unwrap();
+        let log = store.log.lock().unwrap().clone();
+        // get (read), put (refused claim), get (readback), then the second
+        // attempt's read, which must come after the wait.
+        let readback = log[2].0;
+        let second = log[3].0;
+        assert!(second.duration_since(readback) >= Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn contention_on_both_attempts_is_an_error() {
+        let (_, mut ownership) = stale_fleet(vec![Fault::Fail, Fault::Fail]).await;
+        ownership.contention_draw = Some(0);
+        let error = ownership
+            .read_shared_capacity_peers(SAMPLE_MS)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("under contention twice"),
+            "{error:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sample_write_that_errs_but_wrote_succeeds() {
+        let (store, ownership) = stale_fleet(vec![Fault::Pass, Fault::WriteThenFail]).await;
+        let (_, peers) = ownership
+            .read_shared_capacity_peers(SAMPLE_MS)
+            .await
+            .unwrap();
+        assert_eq!(peers[0].node, "node-a");
+        assert_eq!(store.ops(), ["get", "put", "put", "get"]);
+    }
+
+    #[tokio::test]
+    async fn a_sample_write_that_errs_without_writing_fails() {
+        let (_, ownership) = stale_fleet(vec![Fault::Pass, Fault::Fail]).await;
+        let error = ownership
+            .read_shared_capacity_peers(SAMPLE_MS)
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("may have committed"),
+            "{error:#}"
+        );
+        match record(&ownership).await {
+            CapacitySampleWire::Refreshing { claimant, .. } => assert!(ours(claimant.as_deref())),
+            CapacitySampleWire::Ready(_) => panic!("the sample landed"),
+        }
+    }
+
+    #[test]
+    fn the_contention_wait_is_bounded_by_the_interval_and_the_cap() {
+        assert_eq!(capacity_contention_wait_ms(5_000, 499), 499);
+        assert_eq!(capacity_contention_wait_ms(5_000, 500), 500);
+        assert_eq!(capacity_contention_wait_ms(5_000, 501), 0);
+        assert_eq!(capacity_contention_wait_ms(1_000, 100), 100);
+        assert_eq!(capacity_contention_wait_ms(1_000, 101), 0);
+        assert_eq!(
+            capacity_contention_wait_ms(60_000, u64::MAX),
+            u64::MAX % 501
+        );
+        assert_eq!(capacity_contention_wait_ms(5, 7), 0);
+    }
+
+    #[test]
+    fn records_without_the_new_fields_still_read() {
+        let old = br#"{"refreshing":{"expires_ms":1,"previous":{"started_ms":1,"leases":[]}}}"#;
+        match serde_json::from_slice::<CapacitySampleWire>(old).unwrap() {
+            CapacitySampleWire::Refreshing {
+                claimant, previous, ..
+            } => {
+                assert!(claimant.is_none());
+                assert!(previous.unwrap().refresher.is_none());
+            }
+            CapacitySampleWire::Ready(_) => panic!("wrong variant"),
+        }
+        let ready = CapacitySampleWire::Ready(CapacitySample {
+            started_ms: 1,
+            leases: Vec::new(),
+            refresher: None,
+        });
+        assert_eq!(
+            serde_json::to_string(&ready).unwrap(),
+            r#"{"ready":{"started_ms":1,"leases":[]}}"#
+        );
     }
 }
