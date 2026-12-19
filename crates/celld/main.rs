@@ -4584,11 +4584,42 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         let replication = explorer_replication.clone();
         let sample_ms = fleet_sample_ms;
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(std::time::Duration::from_millis(sample_ms));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Nodes started together used to tick in step. The shared sample
+            // is refreshed by the first node to read it after it goes stale,
+            // so every such node then raced to claim the refresh with a
+            // conditional write to the same key, and some object stores
+            // answer that race with 429 rather than 412. Each node now reads
+            // at its own offset into the interval, from its id
+            // (fleet_sample_phase_ms), on a grid counted from the epoch. A
+            // period then usually has one node that finds the sample stale
+            // and refreshes it, and the nodes after it read the new sample.
+            // The second attempt and the claim's read-back in
+            // read_shared_capacity_peers stay as the fallback for the nodes
+            // whose offsets fall close together.
+            //
+            // The first read still runs at once, so the format gate and
+            // balancing start when they always have. Skip, not Delay, keeps
+            // a slow tick from moving the node off its offset for good.
+            let period = std::time::Duration::from_millis(sample_ms);
+            let phase_ms = celld::ownership_store::fleet_sample_phase_ms(&node, sample_ms);
+            let wait_ms = celld::ownership_store::fleet_sample_wait_ms(
+                celld::ownership_store::now_ms(),
+                phase_ms,
+                sample_ms,
+            );
+            let mut tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms),
+                period,
+            );
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut first_read = true;
             let mut settled_after_ms = 0;
             loop {
-                tick.tick().await;
+                if first_read {
+                    first_read = false;
+                } else {
+                    tick.tick().await;
+                }
                 let now_ms = celld::ownership_store::now_ms();
                 // The view is judged at the instant the sample was taken.
                 // Its leases are copies that age while the real nodes renew,
