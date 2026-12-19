@@ -175,6 +175,39 @@ fn capacity_contention_wait_ms(sample_ms: u64, draw: u64) -> u64 {
     draw % cap.saturating_add(1)
 }
 
+/// This node's offset into each fleet sample interval, in `0..sample_ms`:
+/// its id's SHA-256 modulo the interval. A digest rather than std's hasher,
+/// whose output may change between Rust releases, so a node keeps its phase
+/// across builds and nodes on different builds still spread apart.
+pub fn fleet_sample_phase_ms(node: &str, sample_ms: u64) -> u64 {
+    use sha2::Digest;
+    if sample_ms == 0 {
+        return 0;
+    }
+    let digest = sha2::Sha256::digest(node.as_bytes());
+    let mut head = [0u8; 8];
+    head.copy_from_slice(&digest[..8]);
+    u64::from_be_bytes(head) % sample_ms
+}
+
+/// How long from wall time `now_ms` until the next instant that sits
+/// `phase_ms` into an interval of `sample_ms`, counted from the epoch so every
+/// node measures its phase against the same grid. Never zero: an instant
+/// exactly on the phase waits a whole interval, since the read it would start
+/// has just run.
+pub fn fleet_sample_wait_ms(now_ms: u64, phase_ms: u64, sample_ms: u64) -> u64 {
+    if sample_ms == 0 {
+        return 0;
+    }
+    let into = now_ms % sample_ms;
+    let phase = phase_ms % sample_ms;
+    if phase > into {
+        phase - into
+    } else {
+        sample_ms - into + phase
+    }
+}
+
 impl NodeLeaseWire {
     fn into_capacity_peer(self) -> CapacityPeer {
         CapacityPeer {
@@ -2012,5 +2045,63 @@ mod capacity_sample_tests {
             assert_eq!(view.as_ref().unwrap(), &first);
         }
         assert_eq!(store.ops(), ["get", "put", "put"]);
+    }
+}
+
+#[cfg(test)]
+mod fleet_sample_phase_tests {
+    use super::*;
+
+    #[test]
+    fn the_phase_stays_inside_the_interval() {
+        for sample_ms in [1, 2, 7, 1_000, 5_000, 60_000] {
+            for i in 0..200 {
+                let node = format!("node-{i}");
+                assert!(fleet_sample_phase_ms(&node, sample_ms) < sample_ms);
+            }
+        }
+    }
+
+    #[test]
+    fn a_node_keeps_its_phase() {
+        assert_eq!(
+            fleet_sample_phase_ms("node-a", 5_000),
+            fleet_sample_phase_ms("node-a", 5_000)
+        );
+        // The digest is fixed, so these values hold on every build.
+        assert_eq!(fleet_sample_phase_ms("node-a", 5_000), 516);
+        assert_eq!(fleet_sample_phase_ms("node-b", 5_000), 2_138);
+        assert_eq!(fleet_sample_phase_ms("node-c", 5_000), 3_264);
+    }
+
+    #[test]
+    fn different_nodes_spread_across_the_interval() {
+        let phases: std::collections::BTreeSet<u64> = (0..16)
+            .map(|i| fleet_sample_phase_ms(&format!("celld-{i}"), 5_000))
+            .collect();
+        assert!(phases.len() >= 15, "phases collided: {phases:?}");
+        let (low, high) = (phases.first().unwrap(), phases.last().unwrap());
+        assert!(high - low >= 2_500, "phases bunched: {phases:?}");
+    }
+
+    #[test]
+    fn edge_intervals() {
+        assert_eq!(fleet_sample_phase_ms("node-a", 1), 0);
+        assert_eq!(fleet_sample_phase_ms("node-a", 0), 0);
+        assert_eq!(fleet_sample_wait_ms(12_345, 0, 1), 1);
+        assert_eq!(fleet_sample_wait_ms(12_345, 0, 0), 0);
+    }
+
+    #[test]
+    fn the_wait_lands_on_the_phase() {
+        let sample_ms = 5_000;
+        for now_ms in [0, 1, 1_573, 1_574, 1_575, 4_999, 5_000, 1_766_134_800_123] {
+            let wait = fleet_sample_wait_ms(now_ms, 1_574, sample_ms);
+            assert!((1..=sample_ms).contains(&wait), "{now_ms}: {wait}");
+            assert_eq!((now_ms + wait) % sample_ms, 1_574, "{now_ms}: {wait}");
+        }
+        assert_eq!(fleet_sample_wait_ms(1_574, 1_574, sample_ms), sample_ms);
+        assert_eq!(fleet_sample_wait_ms(1_000, 1_574, sample_ms), 574);
+        assert_eq!(fleet_sample_wait_ms(2_000, 1_574, sample_ms), 4_574);
     }
 }
