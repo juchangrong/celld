@@ -99,7 +99,10 @@ fn request(addr: &str, path: &str, timeout: Duration) -> Result<(u16, String), S
         .and_then(|code| code.parse().ok())
         .ok_or_else(|| format!("no status in {head:?}"))?;
     // celld answers chunked; the fixture's bodies are one chunk each.
-    let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+    let body = if head
+        .to_ascii_lowercase()
+        .contains("transfer-encoding: chunked")
+    {
         body.split_once("\r\n")
             .map(|(_, rest)| rest.split("\r\n").next().unwrap_or("").to_string())
             .unwrap_or_default()
@@ -166,7 +169,14 @@ fn hyperdrive_binding_conformance() {
     assert_eq!(binding["frozen"], true, "{binding}");
     assert_eq!(
         binding["keys"],
-        serde_json::json!(["connectionString", "database", "host", "password", "port", "user"]),
+        serde_json::json!([
+            "connectionString",
+            "database",
+            "host",
+            "password",
+            "port",
+            "user"
+        ]),
         "{binding}"
     );
     assert_eq!(binding["host"], "127.0.0.1");
@@ -181,7 +191,11 @@ fn hyperdrive_binding_conformance() {
 
     let (status, body) =
         request(&node.public, "/dial", Duration::from_secs(30)).expect("GET /dial");
-    assert_eq!((status, body.as_str()), (200, "ping"), "connect() to the binding");
+    assert_eq!(
+        (status, body.as_str()),
+        (200, "ping"),
+        "connect() to the binding"
+    );
     drop(node);
 
     let mut refused = spawn(project.path(), None);

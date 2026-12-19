@@ -3125,16 +3125,31 @@ mod hyperdrive_config_tests {
             .iter()
             .find(|b| b["type"] == "hyperdrive")
             .expect("hyperdrive binding in the manifest");
-        assert_eq!(binding, &serde_json::json!({"type": "hyperdrive", "name": "DB", "id": "abc"}));
+        assert_eq!(
+            binding,
+            &serde_json::json!({"type": "hyperdrive", "name": "DB", "id": "abc"})
+        );
     }
 
     #[test]
     fn hyperdrive_binding_refuses_unknown_keys_and_missing_id() {
         for (config, needle) in [
-            (r#"{"name": "hd", "main": "entry.js", "no_bundle": true, "hyperdrive": [{"binding": "DB"}]}"#, "has no `id`"),
-            (r#"{"name": "hd", "main": "entry.js", "no_bundle": true, "hyperdrive": [{"binding": "DB", "id": "a", "caching": {}}]}"#, "`caching`"),
-            (r#"{"name": "hd", "main": "entry.js", "no_bundle": true, "hyperdrive": {"binding": "DB"}}"#, "must be an array"),
-            (r#"{"name": "hd", "main": "entry.js", "no_bundle": true, "vars": {"DB": "x"}, "hyperdrive": [{"binding": "DB", "id": "a"}]}"#, "declared by both"),
+            (
+                r#"{"name": "hd", "main": "entry.js", "no_bundle": true, "hyperdrive": [{"binding": "DB"}]}"#,
+                "has no `id`",
+            ),
+            (
+                r#"{"name": "hd", "main": "entry.js", "no_bundle": true, "hyperdrive": [{"binding": "DB", "id": "a", "caching": {}}]}"#,
+                "`caching`",
+            ),
+            (
+                r#"{"name": "hd", "main": "entry.js", "no_bundle": true, "hyperdrive": {"binding": "DB"}}"#,
+                "must be an array",
+            ),
+            (
+                r#"{"name": "hd", "main": "entry.js", "no_bundle": true, "vars": {"DB": "x"}, "hyperdrive": [{"binding": "DB", "id": "a"}]}"#,
+                "declared by both",
+            ),
         ] {
             let error = match build_config(config) {
                 Ok(_) => panic!("{config} must be refused"),
