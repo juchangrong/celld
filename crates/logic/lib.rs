@@ -63,7 +63,8 @@ enum WhenFull {
     /// node already owns is not placeable elsewhere. It is also the answer
     /// when a capacity lookup answered and named no peer with room, because
     /// a single-node fleet at its cap would otherwise never admit another
-    /// cell again.
+    /// cell again, and when a lookup failed on a fleet the last answered one
+    /// showed as this node alone.
     ShedToAdmit,
     /// Park the waiter and keep every resident. A capacity lookup that could
     /// not answer says nothing about fleet room, so a node must not read it
@@ -748,6 +749,10 @@ pub struct State {
     /// A refusal disproves exactly one load sample. The node becomes eligible
     /// again only after its lease advertises a newer sample.
     capacity_rejections: BTreeMap<NodeId, u64>,
+    /// How many other live nodes the last answered capacity lookup named.
+    /// `Some(0)` means the fleet was this node alone, so a lookup that cannot
+    /// answer has no peer to keep room for. `None` until a lookup answers.
+    capacity_peers_seen: Option<usize>,
     /// Live routing authority is shared by every cell owned by the same node.
     /// Keeping that cache here makes expiry and invalidation deterministic,
     /// rather than an invisible executor optimization.
@@ -883,6 +888,7 @@ impl State {
             capacity_reservations: BTreeMap::new(),
             capacity_samples: BTreeMap::new(),
             capacity_rejections: BTreeMap::new(),
+            capacity_peers_seen: None,
             node_lease_cache: BTreeMap::new(),
             retired_runtime_ops: BTreeMap::new(),
             timed_out_runtime_starts: BTreeSet::new(),
@@ -4294,17 +4300,36 @@ impl State {
                 // to admit a placement a peer had room for, and the released
                 // record then stayed unowned with its epoch retained until
                 // some node read it again.
+                //
+                // A fleet the last answered lookup showed as this node alone
+                // has no peer to keep that room for. Holding there admitted
+                // nothing while the sample kept failing: on a single-node
+                // fleet whose store answered the refresh claims with 429,
+                // every waiter expired with CapacityExhausted. A node that
+                // joined since is seen on the next answered lookup.
+                let when_full = if self.capacity_peers_seen == Some(0) {
+                    WhenFull::ShedToAdmit
+                } else {
+                    WhenFull::HoldResidents
+                };
                 self.activate_or_wait(
                     &id,
                     &mut cell,
                     Activation::Claim(claim),
-                    WhenFull::HoldResidents,
+                    when_full,
                     effects,
                 );
                 self.cells.insert(id, cell);
                 return;
             }
         };
+
+        self.capacity_peers_seen = Some(
+            peers
+                .iter()
+                .filter(|peer| peer.node != self.node && peer.expires_ms > now_ms)
+                .count(),
+        );
 
         // A newer load sample supersedes both reservations made against and
         // refusals of the prior sample. Equal samples deliberately retain
