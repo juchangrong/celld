@@ -438,9 +438,20 @@ pub struct BucketOwnership {
     live: Arc<LiveLoad>,
     lease_ttl_ms: u64,
     /// The shared fleet sample's interval and maximum age, the balancing
-    /// interval in production. Placement and recruitment read the sample
-    /// through it so a burst of either costs one GET each, not a fleet scan.
+    /// interval in production. Placement judges the age of the view it
+    /// keeps by it (`read_shared_capacity_view`).
     fleet_sample_ms: u64,
+    /// The last shared sample this node read, as (taken at, peers). Every
+    /// successful shared read replaces it, and a failed one leaves it, so
+    /// placement keeps the last good view through a bad tick.
+    last_view: Mutex<Option<(u64, Vec<CapacityPeer>)>>,
+    /// One fallback read at a time for placements that find the last view
+    /// too old; the others wait and take its result. It holds the error of
+    /// the last fallback read when that read failed.
+    view_fallback: tokio::sync::Mutex<Option<String>>,
+    /// How many fallback reads have finished. A placement that sees it move
+    /// while it waits knows a read ran on its behalf.
+    view_fallbacks_done: AtomicU64,
     /// Stands in for the random draw of the wait after a contended claim.
     #[cfg(test)]
     contention_draw: Option<u64>,
@@ -558,6 +569,9 @@ impl BucketOwnership {
             live: Arc::new(LiveLoad::default()),
             lease_ttl_ms: 0,
             fleet_sample_ms: 5_000,
+            last_view: Mutex::new(None),
+            view_fallback: tokio::sync::Mutex::new(None),
+            view_fallbacks_done: AtomicU64::new(0),
             #[cfg(test)]
             contention_draw: None,
             #[cfg(all(test, celld_internal_tests))]
@@ -778,17 +792,88 @@ impl BucketOwnership {
     }
 
     /// The shared fleet sample at the configured interval, for a reader that
-    /// is not the balancing tick: a placement. Each costs one GET, and a
-    /// burst of them under a shed or a cap costs one GET each instead of one
-    /// fleet scan each, which on a hundred nodes was a hundred GETs per
-    /// queued activation at the moment the bucket was already busiest. A
-    /// stale sample makes this reader the refresher, so the scan still
-    /// happens once per interval whoever asks first. Follower recruitment
-    /// stays on the direct read: it is bounded by eviction events, and the
-    /// store operations a shared read adds inside the maintenance tick shift
-    /// every scripted fault ordinal in the generative S3 worlds.
+    /// is not the balancing tick: a placement. A burst of placements under a
+    /// shed or a cap once cost one fleet scan each, which on a hundred nodes
+    /// was a hundred GETs per queued activation at the moment the bucket was
+    /// already busiest; a GET of the shared sample each was still one
+    /// request per placement against one key. The balancing tick reads the
+    /// sample every interval, so a placement now takes the view this node
+    /// last read while it is younger than `CAPACITY_PREVIOUS_INTERVALS`
+    /// intervals, the age a reader inside a refresh already accepts, and
+    /// sends no request at all. Only an older view, or none, falls back to a
+    /// shared read, one at a time: a burst of placements behind failed ticks
+    /// makes one read, not one each. Follower recruitment stays on the
+    /// direct read: it is bounded by eviction events, and the store
+    /// operations a shared read adds inside the maintenance tick shift every
+    /// scripted fault ordinal in the generative S3 worlds.
     pub async fn read_shared_capacity_view(&self) -> anyhow::Result<(u64, Vec<CapacityPeer>)> {
-        self.read_shared_capacity_peers(self.fleet_sample_ms).await
+        let max_age_ms = CAPACITY_PREVIOUS_INTERVALS.saturating_mul(self.fleet_sample_ms);
+        if let Some(view) = self.recent_view(max_age_ms) {
+            return Ok(view);
+        }
+        let done_before = self.view_fallbacks_done.load(Ordering::Acquire);
+        let mut last_failure = self.view_fallback.lock().await;
+        // A placement that waited here may find the read it waited on done.
+        if let Some(view) = self.recent_view(max_age_ms) {
+            return Ok(view);
+        }
+        // That read failed: take its answer rather than ask a store that has
+        // just refused, so a burst behind a failing store makes one read.
+        if self.view_fallbacks_done.load(Ordering::Acquire) != done_before {
+            if let Some(error) = last_failure.as_ref() {
+                anyhow::bail!("the fleet sample read this placement waited on failed: {error}");
+            }
+        }
+        let age_ms = self.last_view_age_ms();
+        tracing::info!(
+            event = "placement_view_fallback",
+            age_ms,
+            max_age_ms,
+            "the last fleet sample is too old for placement; reading it"
+        );
+        let read = self.read_shared_capacity_peers(self.fleet_sample_ms).await;
+        *last_failure = read.as_ref().err().map(|error| format!("{error:#}"));
+        self.view_fallbacks_done.fetch_add(1, Ordering::Release);
+        if let Some(error) = last_failure.as_ref() {
+            tracing::info!(
+                event = "placement_view_fallback_failed",
+                age_ms,
+                error = error.as_str(),
+                "placement could not read the fleet sample"
+            );
+        }
+        read
+    }
+
+    /// The last view, when it was taken less than `max_age_ms` ago. A view
+    /// stamped ahead of this node's clock, by a refresher whose clock runs
+    /// ahead, counts as new.
+    fn recent_view(&self, max_age_ms: u64) -> Option<(u64, Vec<CapacityPeer>)> {
+        let now = now_ms();
+        self.last_view
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(view_ms, _)| now.saturating_sub(*view_ms) < max_age_ms)
+            .cloned()
+    }
+
+    /// How old the last view is, or `None` before the first one.
+    fn last_view_age_ms(&self) -> Option<u64> {
+        let now = now_ms();
+        self.last_view
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(view_ms, _)| now.saturating_sub(*view_ms))
+    }
+
+    /// Keeps a view this node read, unless it already holds a newer one.
+    fn remember_view(&self, view: &(u64, Vec<CapacityPeer>)) {
+        let mut last = self.last_view.lock().unwrap();
+        if last.as_ref().is_none_or(|(view_ms, _)| *view_ms <= view.0) {
+            *last = Some(view.clone());
+        }
     }
 
     /// Read the periodic fleet sample shared by balancing and format checks.
@@ -810,6 +895,15 @@ impl BucketOwnership {
         sample_ms: u64,
     ) -> anyhow::Result<(u64, Vec<CapacityPeer>)> {
         anyhow::ensure!(sample_ms > 0, "the fleet sample interval must be positive");
+        let view = self.read_shared_capacity_attempts(sample_ms).await?;
+        self.remember_view(&view);
+        Ok(view)
+    }
+
+    async fn read_shared_capacity_attempts(
+        &self,
+        sample_ms: u64,
+    ) -> anyhow::Result<(u64, Vec<CapacityPeer>)> {
         // Two attempts: a node that loses the claim race re-reads once, so it
         // takes the winner's previous view or result instead of reporting the
         // sample unavailable. Ticks on nodes started together stay aligned
@@ -1457,6 +1551,9 @@ mod capacity_sample_tests {
         inner: InMemory,
         faults: Mutex<VecDeque<Fault>>,
         log: Mutex<Vec<(Instant, &'static str)>>,
+        /// Holds every read of the sample key this long, so concurrent
+        /// readers overlap.
+        get_delay: Mutex<Option<Duration>>,
     }
 
     impl std::fmt::Display for FaultyStore {
@@ -1524,6 +1621,10 @@ mod capacity_sample_tests {
         ) -> object_store::Result<GetResult> {
             if location.as_ref() == CAPACITY_SAMPLE_KEY {
                 self.note("get");
+                let delay = *self.get_delay.lock().unwrap();
+                if let Some(delay) = delay {
+                    tokio::time::sleep(delay).await;
+                }
             }
             self.inner.get_opts(location, options).await
         }
@@ -1784,5 +1885,132 @@ mod capacity_sample_tests {
             serde_json::to_string(&ready).unwrap(),
             r#"{"ready":{"started_ms":1,"leases":[]}}"#
         );
+    }
+
+    fn forget_ops(store: &FaultyStore) {
+        store.log.lock().unwrap().clear();
+    }
+
+    fn remembered(ownership: &BucketOwnership) -> Option<(u64, Vec<CapacityPeer>)> {
+        ownership.last_view.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn placement_takes_a_fresh_view_without_a_request() {
+        let (store, ownership) = stale_fleet(vec![]).await;
+        let ticked = ownership
+            .read_shared_capacity_peers(SAMPLE_MS)
+            .await
+            .unwrap();
+        forget_ops(&store);
+        let view = ownership.read_shared_capacity_view().await.unwrap();
+        assert_eq!(view, ticked);
+        assert!(store.ops().is_empty(), "requests: {:?}", store.ops());
+    }
+
+    #[tokio::test]
+    async fn placement_reads_when_the_view_is_older_than_three_intervals() {
+        let (store, ownership) = stale_fleet(vec![]).await;
+        let limit = CAPACITY_PREVIOUS_INTERVALS * SAMPLE_MS;
+        let (_, mut old) = ownership
+            .read_shared_capacity_peers(SAMPLE_MS)
+            .await
+            .unwrap();
+        old[0].node = "node-old".to_string();
+        // The tick left a fresh sample; make it stale so a fallback refreshes.
+        let stale = serde_json::json!({ "ready": sample_json(now_ms() - 60_000, None) });
+        store
+            .inner
+            .put(
+                &Path::from(CAPACITY_SAMPLE_KEY),
+                serde_json::to_vec(&stale).unwrap().into(),
+            )
+            .await
+            .unwrap();
+        forget_ops(&store);
+
+        *ownership.last_view.lock().unwrap() = Some((now_ms() - limit + 1_000, old.clone()));
+        let (_, peers) = ownership.read_shared_capacity_view().await.unwrap();
+        assert_eq!(peers, old);
+        assert!(store.ops().is_empty(), "requests: {:?}", store.ops());
+
+        *ownership.last_view.lock().unwrap() = Some((now_ms() - limit - 1, old));
+        let (view_ms, peers) = ownership.read_shared_capacity_view().await.unwrap();
+        assert_eq!(peers[0].node, "node-a");
+        assert_eq!(store.ops(), ["get", "put", "put"]);
+        assert_eq!(remembered(&ownership), Some((view_ms, peers)));
+    }
+
+    #[tokio::test]
+    async fn placement_reads_before_the_first_tick() {
+        let (store, ownership) = stale_fleet(vec![]).await;
+        let (_, peers) = ownership.read_shared_capacity_view().await.unwrap();
+        assert_eq!(peers[0].node, "node-a");
+        assert_eq!(store.ops(), ["get", "put", "put"]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_tick_keeps_the_last_view() {
+        let (store, mut ownership) = stale_fleet(vec![]).await;
+        ownership.contention_draw = Some(0);
+        let ticked = ownership
+            .read_shared_capacity_peers(SAMPLE_MS)
+            .await
+            .unwrap();
+        // The sample goes stale and both claims of the next tick fail.
+        let stale = serde_json::json!({ "ready": sample_json(now_ms() - 60_000, None) });
+        store
+            .inner
+            .put(
+                &Path::from(CAPACITY_SAMPLE_KEY),
+                serde_json::to_vec(&stale).unwrap().into(),
+            )
+            .await
+            .unwrap();
+        *store.faults.lock().unwrap() = vec![Fault::Fail, Fault::Fail].into();
+        assert!(ownership
+            .read_shared_capacity_peers(SAMPLE_MS)
+            .await
+            .is_err());
+        assert_eq!(remembered(&ownership), Some(ticked.clone()));
+
+        forget_ops(&store);
+        let view = ownership.read_shared_capacity_view().await.unwrap();
+        assert_eq!(view, ticked);
+        assert!(store.ops().is_empty(), "requests: {:?}", store.ops());
+    }
+
+    #[tokio::test]
+    async fn concurrent_placements_behind_a_failing_read_make_one_read() {
+        let (store, mut ownership) = stale_fleet(vec![]).await;
+        ownership.contention_draw = Some(0);
+        *store.get_delay.lock().unwrap() = Some(Duration::from_millis(50));
+        *store.faults.lock().unwrap() = vec![Fault::Fail, Fault::Fail].into();
+        let views =
+            futures_util::future::join_all((0..8).map(|_| ownership.read_shared_capacity_view()))
+                .await;
+        assert!(views.iter().all(Result::is_err), "{views:?}");
+        // One read: claim, read back, claim again after the wait, read back.
+        assert_eq!(store.ops(), ["get", "put", "get", "get", "put", "get"]);
+
+        // The next placement after the burst tries again.
+        forget_ops(&store);
+        let (_, peers) = ownership.read_shared_capacity_view().await.unwrap();
+        assert_eq!(peers[0].node, "node-a");
+        assert_eq!(store.ops(), ["get", "put", "put"]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_placements_make_one_read() {
+        let (store, ownership) = stale_fleet(vec![]).await;
+        *store.get_delay.lock().unwrap() = Some(Duration::from_millis(50));
+        let views =
+            futures_util::future::join_all((0..8).map(|_| ownership.read_shared_capacity_view()))
+                .await;
+        let first = views[0].as_ref().unwrap().clone();
+        for view in &views {
+            assert_eq!(view.as_ref().unwrap(), &first);
+        }
+        assert_eq!(store.ops(), ["get", "put", "put"]);
     }
 }
