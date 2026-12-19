@@ -7,6 +7,7 @@
 //! `celld-logic`.
 
 use crate::bucket::Bucket;
+use crate::capacity_view::{CapacityViewCache, Plan};
 use crate::host_services::HostMetricsSample;
 use anyhow::Context;
 use celld_logic::{
@@ -407,6 +408,10 @@ pub struct BucketOwnership {
     /// interval in production. Placement and recruitment read the sample
     /// through it so a burst of either costs one GET each, not a fleet scan.
     fleet_sample_ms: u64,
+    /// Placements' copy of the shared fleet sample (`crate::capacity_view`).
+    /// The lock is held across a read, so a node has one placement read in
+    /// flight and the placements behind it take its answer.
+    capacity_view: tokio::sync::Mutex<CapacityViewCache<Vec<CapacityPeer>>>,
     /// A deterministic execution must not publish ambient process telemetry into
     /// its authoritative store. The override leaves the simulated clock and
     /// the live Actor counters load-bearing.
@@ -521,6 +526,7 @@ impl BucketOwnership {
             live: Arc::new(LiveLoad::default()),
             lease_ttl_ms: 0,
             fleet_sample_ms: 5_000,
+            capacity_view: tokio::sync::Mutex::new(CapacityViewCache::default()),
             #[cfg(all(test, celld_internal_tests))]
             ambient_load_override: None,
             own_log: std::sync::Mutex::new((0, None)),
@@ -748,8 +754,44 @@ impl BucketOwnership {
     /// stays on the direct read: it is bounded by eviction events, and the
     /// store operations a shared read adds inside the maintenance tick shift
     /// every scripted fault ordinal in the generative S3 worlds.
+    ///
+    /// Unlike the balancing tick, a placement takes an older view when the
+    /// read fails (`crate::capacity_view`): the last one while it is younger
+    /// than `CAPACITY_PREVIOUS_INTERVALS` intervals, the age a reader already
+    /// accepts from a refresh in flight. A failed read otherwise holds every
+    /// resident of a node at its cap, and on a fleet whose store refuses
+    /// concurrent claims with 429 that held them until the waiters expired.
     pub async fn read_shared_capacity_view(&self) -> anyhow::Result<(u64, Vec<CapacityPeer>)> {
-        self.read_shared_capacity_peers(self.fleet_sample_ms).await
+        let sample_ms = self.fleet_sample_ms;
+        let mut cache = self.capacity_view.lock().await;
+        match cache.plan(now_ms(), sample_ms, CAPACITY_PREVIOUS_INTERVALS) {
+            Plan::Reuse(view_ms, peers) => return Ok((view_ms, peers)),
+            Plan::BackOff(Some(view)) => return Ok(view),
+            Plan::BackOff(None) => {
+                anyhow::bail!("the fleet sample read is backing off after a failure")
+            }
+            Plan::Read => {}
+        }
+        match self.read_shared_capacity_peers(sample_ms).await {
+            Ok((view_ms, peers)) => {
+                cache.succeeded(view_ms, peers.clone());
+                Ok((view_ms, peers))
+            }
+            Err(error) => {
+                let now = now_ms();
+                let retry_at_ms = cache.failed(now, sample_ms, rand::random::<f64>());
+                let fallback = cache.fallback(now, sample_ms, CAPACITY_PREVIOUS_INTERVALS);
+                tracing::info!(
+                    event = "fleet_sample_read_failed",
+                    error = format!("{error:#}"),
+                    retry_in_ms = retry_at_ms.saturating_sub(now),
+                    fallback = fallback.is_some(),
+                    fallback_age_ms = fallback.as_ref().map_or(0, |(view_ms, _)| now.saturating_sub(*view_ms)),
+                    "a placement's fleet sample read failed"
+                );
+                fallback.ok_or(error)
+            }
+        }
     }
 
     /// Read the periodic fleet sample shared by balancing and format checks.
