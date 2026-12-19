@@ -1059,14 +1059,18 @@ pub(crate) fn hyperdrive_objects(
     let mut out = Vec::with_capacity(declared.len());
     for (name, id) in declared {
         let Some(Value::Object(config)) = configs.get(id) else {
-            anyhow::bail!("CELLD_HYPERDRIVE has no entry for hyperdrive id {id:?} (binding {name})");
+            anyhow::bail!(
+                "CELLD_HYPERDRIVE has no entry for hyperdrive id {id:?} (binding {name})"
+            );
         };
         let text = |key: &str| -> anyhow::Result<String> {
             config
                 .get(key)
                 .and_then(Value::as_str)
                 .map(str::to_string)
-                .ok_or_else(|| anyhow::anyhow!("CELLD_HYPERDRIVE entry {id:?} has no string `{key}`"))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("CELLD_HYPERDRIVE entry {id:?} has no string `{key}`")
+                })
         };
         let host = text("host")?;
         let user = text("user")?;
@@ -1083,7 +1087,11 @@ pub(crate) fn hyperdrive_objects(
             .and_then(Value::as_str)
             .unwrap_or("postgresql")
             .to_string();
-        let host_part = if host.contains(':') { format!("[{host}]") } else { host.clone() };
+        let host_part = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
         let connection_string = format!(
             "{scheme}://{}:{}@{host_part}:{port}/{}",
             percent_encode(&user),
@@ -1138,7 +1146,10 @@ mod hyperdrive_tests {
         let objects = hyperdrive_objects(&declared, raw).unwrap();
         let object: serde_json::Value = serde_json::from_str(&objects[0].1).unwrap();
         assert_eq!(objects[0].0, "DB");
-        assert_eq!(object["connectionString"], "postgresql://u%3A1:p%40ss%20w@[::1]:19070/my%20db");
+        assert_eq!(
+            object["connectionString"],
+            "postgresql://u%3A1:p%40ss%20w@[::1]:19070/my%20db"
+        );
         assert_eq!(object["port"], 19070);
     }
 
@@ -1149,8 +1160,14 @@ mod hyperdrive_tests {
             ("{}", "no entry for hyperdrive id"),
             ("[]", "JSON object"),
             ("nope", "not JSON"),
-            (r#"{"d0": {"host": "h", "port": 0, "user": "u", "password": "p", "database": "d"}}"#, "valid `port`"),
-            (r#"{"d0": {"host": "h", "port": 1, "user": "u", "database": "d"}}"#, "`password`"),
+            (
+                r#"{"d0": {"host": "h", "port": 0, "user": "u", "password": "p", "database": "d"}}"#,
+                "valid `port`",
+            ),
+            (
+                r#"{"d0": {"host": "h", "port": 1, "user": "u", "database": "d"}}"#,
+                "`password`",
+            ),
         ] {
             let error = hyperdrive_objects(&declared, raw).unwrap_err().to_string();
             assert!(error.contains(needle), "{raw}: {error}");
