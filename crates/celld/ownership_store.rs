@@ -446,8 +446,12 @@ pub struct BucketOwnership {
     /// placement keeps the last good view through a bad tick.
     last_view: Mutex<Option<(u64, Vec<CapacityPeer>)>>,
     /// One fallback read at a time for placements that find the last view
-    /// too old; the others wait and take its result.
-    view_fallback: tokio::sync::Mutex<()>,
+    /// too old; the others wait and take its result. It holds the error of
+    /// the last fallback read when that read failed.
+    view_fallback: tokio::sync::Mutex<Option<String>>,
+    /// How many fallback reads have finished. A placement that sees it move
+    /// while it waits knows a read ran on its behalf.
+    view_fallbacks_done: AtomicU64,
     /// Stands in for the random draw of the wait after a contended claim.
     #[cfg(test)]
     contention_draw: Option<u64>,
@@ -566,7 +570,8 @@ impl BucketOwnership {
             lease_ttl_ms: 0,
             fleet_sample_ms: 5_000,
             last_view: Mutex::new(None),
-            view_fallback: tokio::sync::Mutex::new(()),
+            view_fallback: tokio::sync::Mutex::new(None),
+            view_fallbacks_done: AtomicU64::new(0),
             #[cfg(test)]
             contention_draw: None,
             #[cfg(all(test, celld_internal_tests))]
@@ -806,10 +811,18 @@ impl BucketOwnership {
         if let Some(view) = self.recent_view(max_age_ms) {
             return Ok(view);
         }
-        let _fallback = self.view_fallback.lock().await;
+        let done_before = self.view_fallbacks_done.load(Ordering::Acquire);
+        let mut last_failure = self.view_fallback.lock().await;
         // A placement that waited here may find the read it waited on done.
         if let Some(view) = self.recent_view(max_age_ms) {
             return Ok(view);
+        }
+        // That read failed: take its answer rather than ask a store that has
+        // just refused, so a burst behind a failing store makes one read.
+        if self.view_fallbacks_done.load(Ordering::Acquire) != done_before {
+            if let Some(error) = last_failure.as_ref() {
+                anyhow::bail!("the fleet sample read this placement waited on failed: {error}");
+            }
         }
         let age_ms = self.last_view_age_ms();
         tracing::info!(
@@ -818,18 +831,18 @@ impl BucketOwnership {
             max_age_ms,
             "the last fleet sample is too old for placement; reading it"
         );
-        match self.read_shared_capacity_peers(self.fleet_sample_ms).await {
-            Ok(view) => Ok(view),
-            Err(error) => {
-                tracing::info!(
-                    event = "placement_view_fallback_failed",
-                    age_ms,
-                    error = format!("{error:#}"),
-                    "placement could not read the fleet sample"
-                );
-                Err(error)
-            }
+        let read = self.read_shared_capacity_peers(self.fleet_sample_ms).await;
+        *last_failure = read.as_ref().err().map(|error| format!("{error:#}"));
+        self.view_fallbacks_done.fetch_add(1, Ordering::Release);
+        if let Some(error) = last_failure.as_ref() {
+            tracing::info!(
+                event = "placement_view_fallback_failed",
+                age_ms,
+                error = error.as_str(),
+                "placement could not read the fleet sample"
+            );
         }
+        read
     }
 
     /// The last view, when it was taken less than `max_age_ms` ago. A view
@@ -1965,6 +1978,26 @@ mod capacity_sample_tests {
         let view = ownership.read_shared_capacity_view().await.unwrap();
         assert_eq!(view, ticked);
         assert!(store.ops().is_empty(), "requests: {:?}", store.ops());
+    }
+
+    #[tokio::test]
+    async fn concurrent_placements_behind_a_failing_read_make_one_read() {
+        let (store, mut ownership) = stale_fleet(vec![]).await;
+        ownership.contention_draw = Some(0);
+        *store.get_delay.lock().unwrap() = Some(Duration::from_millis(50));
+        *store.faults.lock().unwrap() = vec![Fault::Fail, Fault::Fail].into();
+        let views =
+            futures_util::future::join_all((0..8).map(|_| ownership.read_shared_capacity_view()))
+                .await;
+        assert!(views.iter().all(Result::is_err), "{views:?}");
+        // One read: claim, read back, claim again after the wait, read back.
+        assert_eq!(store.ops(), ["get", "put", "get", "get", "put", "get"]);
+
+        // The next placement after the burst tries again.
+        forget_ops(&store);
+        let (_, peers) = ownership.read_shared_capacity_view().await.unwrap();
+        assert_eq!(peers[0].node, "node-a");
+        assert_eq!(store.ops(), ["get", "put", "put"]);
     }
 
     #[tokio::test]
